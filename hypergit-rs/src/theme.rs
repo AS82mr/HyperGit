@@ -36,6 +36,7 @@ pub struct Palette {
     pub inner_rim: Hsla,
     pub liquid_lens_bg: Hsla,
     pub liquid_lens_rim: Hsla,
+    pub liquid_lens_caustic: Hsla,
     pub liquid_caustic: Hsla,
     pub pill_bg: Hsla,
     pub input_bg: Hsla,
@@ -177,6 +178,13 @@ fn builtin_themes(dark: bool) -> Vec<ThemeEntry> {
             source: ThemeSource::BuiltIn,
             bg_hex: if dark { 0x0B0F15 } else { 0xEDF1F7 },
             accent_hex: 0x00B7C3,
+        },
+        ThemeEntry {
+            id: "builtin:pitch".into(),
+            label: "Pitch Black".into(),
+            source: ThemeSource::BuiltIn,
+            bg_hex: if dark { 0x040406 } else { 0xEEF0F4 },
+            accent_hex: if dark { 0xE8ECF4 } else { 0x111827 },
         },
         ThemeEntry {
             id: "builtin:midnight".into(),
@@ -401,6 +409,20 @@ fn read_toml_tokens(path: PathBuf, dark: bool) -> Option<CustomThemeTokens> {
 
 fn resolve_theme_tokens(id: &str, dark: bool) -> (String, CustomThemeTokens) {
     if let Some(slug) = id.strip_prefix("builtin:") {
+        if slug == "pitch" {
+            return (
+                "Pitch Black".to_string(),
+                CustomThemeTokens {
+                    window_bg: Some(if dark { 0x040406 } else { 0xEEF0F4 }),
+                    card_bg: Some(if dark { 0x0C0C10 } else { 0xFFFFFF }),
+                    content_bg: Some(if dark { 0x08080B } else { 0xE5E8EE }),
+                    accent: Some(if dark { 0xE8ECF4 } else { 0x111827 }),
+                    accent_text: Some(if dark { 0x06080B } else { 0xFFFFFF }),
+                    border: Some(if dark { (0xFFFFFF, 0x1E) } else { (0x0F172A, 0x22) }),
+                    ..Default::default()
+                },
+            );
+        }
         let (label, bg, acc) = match slug {
             "midnight" => ("Midnight", if dark { 0x0B0E1D } else { 0xEEF0FA }, 0x7C8CFF),
             "amber" => ("Amber", if dark { 0x12100E } else { 0xF7F4EF }, 0xF59E0B),
@@ -584,14 +606,14 @@ pub fn load_palette(cfg: &Config) -> Palette {
         let input_bg = if is_oled {
             rgba(0xFFFFFF08).into()
         } else if is_liquid {
-            with_alpha(blend_rgb(0x050C14, 0xFFFFFF, 0.08 * sh), (0x46 as f32 + 0x26 as f32 * op) as u8)
+            with_alpha(0x060D16, (0x44 as f32 + 0x24 as f32 * op) as u8)
         } else {
             custom.content_bg.map(|c| with_alpha(c, 0xD4)).unwrap_or_else(|| rgba(0x00000046).into())
         };
         let surface = if is_oled {
             rgba(0xFFFFFF09).into()
         } else if is_liquid {
-            with_alpha(blend_rgb(card_hex, 0xE6F6FF, 0.10 * sh), card_alpha)
+            with_alpha(blend_rgb(0x182636, 0xFFFFFF, 0.14 * sh), ((op * 0.42) * 255.0).round().clamp(52.0, 128.0) as u8)
         } else if is_tinted {
             with_alpha(blend_rgb(card_hex, acc_u, 0.08), card_alpha)
         } else {
@@ -649,14 +671,19 @@ pub fn load_palette(cfg: &Config) -> Palette {
             _ => Hsla::from(rgba(0)),
         };
         let liquid_lens_bg = if is_liquid {
-            with_alpha(blend_rgb(0xFFFFFF, acc_u, 0.50), (0x28 as f32 + 0x22 as f32 * sh) as u8)
+            with_alpha(blend_rgb(0xFFFFFF, acc_u, 0.28), (0x24 as f32 + 0x22 as f32 * sh) as u8)
         } else {
             with_alpha(acc_u, if is_tinted { 0x3A } else { 0x2C })
         };
         let liquid_lens_rim = if is_liquid {
-            with_alpha(0xFFFFFF, (0x58 as f32 + 0x44 as f32 * sh) as u8)
+            with_alpha(0xFFFFFF, (0x64 as f32 + 0x48 as f32 * sh) as u8)
         } else {
             accent_border
+        };
+        let liquid_lens_caustic = if is_liquid {
+            with_alpha(blend_rgb(0x7DE8FF, acc_u, 0.45), (0x50 as f32 + 0x45 as f32 * sh) as u8)
+        } else {
+            Hsla::from(rgba(0))
         };
         let liquid_caustic = if is_liquid {
             with_alpha(0xE6F8FF, (0x0C as f32 + 0x12 as f32 * sh) as u8)
@@ -678,6 +705,7 @@ pub fn load_palette(cfg: &Config) -> Palette {
             inner_rim,
             liquid_lens_bg,
             liquid_lens_rim,
+            liquid_lens_caustic,
             liquid_caustic,
             pill_bg: if is_oled { rgb(0x000000).into() } else { with_alpha(base_hex, bg_alpha.max(0xDE)) },
             input_bg,
@@ -771,14 +799,19 @@ pub fn load_palette(cfg: &Config) -> Palette {
                 .unwrap_or_else(|| rgba(0x0F172A30).into())
         };
         let liquid_lens_bg = if is_liquid {
-            with_alpha(0xFFFFFF, (0x92 as f32 + 0x36 as f32 * sh) as u8)
+            with_alpha(0xFFFFFF, (0xA8 as f32 + 0x2E as f32 * sh) as u8)
         } else {
             with_alpha(acc_u, 0x24)
         };
         let liquid_lens_rim = if is_liquid {
-            with_alpha(0xFFFFFF, 0xF2)
+            with_alpha(0xFFFFFF, 0xF8)
         } else {
             accent_border
+        };
+        let liquid_lens_caustic = if is_liquid {
+            with_alpha(blend_rgb(0x7DE8FF, acc_u, 0.45), (0x46 as f32 + 0x38 as f32 * sh) as u8)
+        } else {
+            Hsla::from(rgba(0))
         };
         let liquid_caustic = if is_liquid {
             with_alpha(0xFFFFFF, (0x38 as f32 + 0x30 as f32 * sh) as u8)
@@ -813,6 +846,7 @@ pub fn load_palette(cfg: &Config) -> Palette {
             },
             liquid_lens_bg,
             liquid_lens_rim,
+            liquid_lens_caustic,
             liquid_caustic,
             pill_bg: with_alpha(base_hex, bg_alpha.max(0xE8)),
             input_bg,

@@ -62,6 +62,7 @@ pub struct CommitInfo {
     pub author: String,
     pub rel: String,
     pub subject: String,
+    pub files: Vec<CommitFile>,
 }
 
 #[derive(Clone, Debug)]
@@ -471,29 +472,69 @@ pub fn checkout_branch(root: &str, branch: &str, create: bool) -> OpResult {
     to_op(res, &format!("Switched to {b}"))
 }
 
+fn parse_name_status_line(ln: &str) -> Option<CommitFile> {
+    let trimmed = ln.trim_end_matches('\r');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('\t').collect();
+    let code = parts.first()?.trim();
+    let ch = code.chars().next()?;
+    match ch {
+        'R' if parts.len() >= 3 => Some(CommitFile {
+            status: 'R',
+            path: parts[2].to_string(),
+            old_path: Some(parts[1].to_string()),
+        }),
+        'C' if parts.len() >= 3 => Some(CommitFile {
+            status: 'A',
+            path: parts[2].to_string(),
+            old_path: Some(parts[1].to_string()),
+        }),
+        _ if parts.len() >= 2 => Some(CommitFile {
+            status: ch,
+            path: parts[1].to_string(),
+            old_path: None,
+        }),
+        _ => None,
+    }
+}
+
 pub fn get_log(root: &str, limit: usize) -> Vec<CommitInfo> {
     let arg_n = format!("-n{limit}");
-    let Ok(out) = run_git(&["log", &arg_n, "--pretty=format:%H\x1f%h\x1f%an\x1f%ar\x1f%s"], Some(root)) else {
+    let Ok(out) = run_git(
+        &[
+            "log",
+            &arg_n,
+            "--name-status",
+            "-M",
+            "--pretty=format:\x1e%H\x1f%h\x1f%an\x1f%ar\x1f%s",
+        ],
+        Some(root),
+    ) else {
         return Vec::new();
     };
     if !out.status.success() {
         return Vec::new();
     }
     String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|ln| {
-            let parts: Vec<&str> = ln.splitn(5, '\x1f').collect();
-            if parts.len() == 5 {
-                Some(CommitInfo {
-                    hash: parts[0].into(),
-                    short: parts[1].into(),
-                    author: parts[2].into(),
-                    rel: parts[3].into(),
-                    subject: parts[4].into(),
-                })
-            } else {
-                None
+        .split('\x1e')
+        .filter_map(|block| {
+            let mut lines = block.lines().map(|l| l.trim_end_matches('\r')).filter(|l| !l.trim().is_empty());
+            let header = lines.next()?;
+            let parts: Vec<&str> = header.splitn(5, '\x1f').collect();
+            if parts.len() != 5 {
+                return None;
             }
+            let files: Vec<CommitFile> = lines.filter_map(parse_name_status_line).collect();
+            Some(CommitInfo {
+                hash: parts[0].into(),
+                short: parts[1].into(),
+                author: parts[2].into(),
+                rel: parts[3].into(),
+                subject: parts[4].into(),
+                files,
+            })
         })
         .collect()
 }
@@ -542,6 +583,7 @@ pub fn commit_web_url(origin_url: &str, hash: &str) -> Option<String> {
     Some(format!("https://{host}/{clean_path}{seg}{h}"))
 }
 
+#[allow(dead_code)]
 pub fn get_commit_files(root: &str, hash: &str) -> Vec<CommitFile> {
     let Ok(out) = run_git(&["diff-tree", "--no-commit-id", "--name-status", "-r", "-M", "--root", hash], Some(root)) else {
         return Vec::new();
@@ -551,33 +593,7 @@ pub fn get_commit_files(root: &str, hash: &str) -> Vec<CommitFile> {
     }
     String::from_utf8_lossy(&out.stdout)
         .lines()
-        .filter_map(|ln| {
-            let trimmed = ln.trim_end_matches('\r');
-            if trimmed.is_empty() {
-                return None;
-            }
-            let parts: Vec<&str> = trimmed.split('\t').collect();
-            let code = parts.first()?.trim();
-            let ch = code.chars().next()?;
-            match ch {
-                'R' if parts.len() >= 3 => Some(CommitFile {
-                    status: 'R',
-                    path: parts[2].to_string(),
-                    old_path: Some(parts[1].to_string()),
-                }),
-                'C' if parts.len() >= 3 => Some(CommitFile {
-                    status: 'A',
-                    path: parts[2].to_string(),
-                    old_path: Some(parts[1].to_string()),
-                }),
-                _ if parts.len() >= 2 => Some(CommitFile {
-                    status: ch,
-                    path: parts[1].to_string(),
-                    old_path: None,
-                }),
-                _ => None,
-            }
-        })
+        .filter_map(parse_name_status_line)
         .collect()
 }
 

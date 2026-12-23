@@ -27,7 +27,7 @@ Stage, diff, commit, push, roll back single files from older commits, and custom
 ## Showcases
 
 ### Liquid Glass Surface &amp; Universal Spring DNA
-Every segmented control (`SURFACE STYLE`, `MODE`, `Animation Feel`, `ISLAND POSITION`), toggle switch (with iOS-style elastic thumb squish), popover, accordion, and magnifier slider runs on closed-form damped springs at 240 Hz. Switch to **`Liquid`** for translucent optical glass tuned live with **Glass Opacity** and **Refraction Sheen** magnifier sliders.
+Every segmented control (`SURFACE STYLE`, `MODE`, `Animation Feel`, `ISLAND POSITION`), the top tab bar, toggle switches (with pixel-perfect iOS thumb glide & elastic squish), popovers, accordions, and crystal droplet sliders run on closed-form damped springs at 240 Hz. Switch to **`Liquid`** for translucent optical glass with live **Glass Opacity** and **Refraction Sheen** magnifier sliders.
 
 <div align="center">
   <img src="assets/liquid-glass.png" alt="HyperGit Liquid Glass surface with magnifier sliders" width="520" />
@@ -41,7 +41,7 @@ Click any commit to expand its changed files, revert a single file from an older
 </div>
 
 ### RustyFiles Theme Sync &amp; Standalone Custom Theme Studio
-One clean **`Sync with RustyFiles`** switch mirrors Dark/Light/System mode, installed theme packs, accent color, and UI font — or run **completely standalone** with 4 built-in themes (`Default`, `Midnight`, `Amber`, `Emerald`), **OLED** mode (dark-locked with Light grayed out), and an inline **Custom Theme Studio** that saves editable `theme.toml` files to `%APPDATA%\hypergit\themes\`.
+One clean **`Sync with RustyFiles`** switch mirrors Dark/Light/System mode, installed theme packs, accent color, and UI font — or run **completely standalone** with 5 built-in themes (`Default`, `Pitch Black`, `Midnight`, `Amber`, `Emerald`), **OLED** mode (dark-locked with Light grayed out), and an inline **Custom Theme Studio** that saves editable `theme.toml` files to `%APPDATA%\hypergit\themes\`.
 
 <div align="center">
   <img src="assets/themes-studio.png" alt="Appearance, Honest Surface Styles and Custom Theme Studio" width="92%" />
@@ -71,7 +71,7 @@ Grab the pill/orb or header grip handle and drag across single, ultrawide, or mu
 
 ## Install (Prebuilt Binary)
 
-1. Download **`hypergit-0.8.0-x64.zip`** (or `hypergit.exe`) from [Releases](https://github.com/AS82mr/HyperGit/releases/latest).
+1. Download **`hypergit-0.9.0-x64.zip`** (or `hypergit.exe`) from [Releases](https://github.com/AS82mr/HyperGit/releases/latest).
 2. Optional: verify the SHA-256 hash against `SHA256SUMS.txt`.
 3. Launch `hypergit.exe` (single-instance, ~36 MB RAM, zero console window).
 4. Optional CLI flags:

@@ -145,6 +145,13 @@ impl Motion {
     pub fn target(&self) -> f32 {
         self.target as f32
     }
+
+    pub fn remaining_delta(&self, now: f64) -> f32 {
+        if self.settled {
+            return 0.0;
+        }
+        (self.target - self.eval_raw(now).0).abs() as f32
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,8 +199,8 @@ pub struct IslandRig {
     pub pill_flash: Motion,
     /// Floating orb hover/drag scale feel (0.0 -> 1.0).
     pub orb_hover: Motion,
-    /// History commit accordion expand animation (0.0 -> 1.0).
-    pub commit_accordion: Motion,
+    /// Per-commit accordion expand/collapse springs keyed by commit hash.
+    pub commit_accordions: HashMap<String, Motion>,
     /// Universal sliding segmented pill springs (Surface, Mode, Motion, Dock).
     pub surface_idx: Motion,
     pub mode_idx: Motion,
@@ -224,7 +231,7 @@ impl IslandRig {
             celebrate: Motion::at(SpringSpec::new(9.5, 0.78), 1.0),
             pill_flash: Motion::at(SpringSpec::critical(5.5), 0.0),
             orb_hover: Motion::at(SpringSpec::new(34.0, 0.74), 0.0),
-            commit_accordion: Motion::at(SpringSpec::new(32.0, 0.86), 1.0),
+            commit_accordions: HashMap::new(),
             surface_idx: Motion::at(SpringSpec::new(34.0, 0.78), 0.0),
             mode_idx: Motion::at(SpringSpec::new(34.0, 0.78), 0.0),
             motion_idx: Motion::at(SpringSpec::new(34.0, 0.78), 0.0),
@@ -324,15 +331,22 @@ impl IslandRig {
         self.pill_flash.snap_and_animate(1.0, 0.0, SpringSpec::critical(4.6), now, animate);
     }
 
-    pub fn trigger_accordion(&mut self, preset: MotionPreset) {
-        let now = self.now();
-        self.commit_accordion.snap_and_animate(
-            0.0,
-            1.0,
-            SpringSpec::new(32.0, 0.86),
-            now,
-            preset != MotionPreset::Reduced,
-        );
+    pub fn sample_accordion(&mut self, hash: &str, open: bool, preset: MotionPreset, now: f64) -> f32 {
+        let target = if open { 1.0 } else { 0.0 };
+        let entry = self
+            .commit_accordions
+            .entry(hash.to_string())
+            .or_insert_with(|| Motion::at(SpringSpec::new(28.0, 0.82), 0.0));
+        if (entry.target() - target).abs() > 0.01 {
+            entry.set_target(target, now, preset != MotionPreset::Reduced);
+        }
+        entry.sample(now)
+    }
+
+    pub fn prune_accordions(&mut self) {
+        if self.commit_accordions.len() > 36 {
+            self.commit_accordions.retain(|_, m| m.target() > 0.5 || m.is_moving());
+        }
     }
 
     pub fn set_surface_idx(&mut self, idx: usize, preset: MotionPreset) {
@@ -380,7 +394,7 @@ impl IslandRig {
         let entry = self
             .toggle_springs
             .entry(key.to_string())
-            .or_insert_with(|| Motion::at(SpringSpec::new(38.0, 0.76), target));
+            .or_insert_with(|| Motion::at(SpringSpec::new(42.0, 0.78), target));
         if (entry.target() - target).abs() > 0.01 {
             entry.set_target(target, now, preset != MotionPreset::Reduced);
         }
@@ -400,7 +414,7 @@ impl IslandRig {
             || self.celebrate.is_moving()
             || self.pill_flash.is_moving()
             || self.orb_hover.is_moving()
-            || self.commit_accordion.is_moving()
+            || self.commit_accordions.values().any(|m| m.is_moving())
             || self.surface_idx.is_moving()
             || self.mode_idx.is_moving()
             || self.motion_idx.is_moving()
