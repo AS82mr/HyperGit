@@ -26,7 +26,7 @@ Runs completely standalone alongside RustyFiles — zero fork needed — docking
 - **Live RustyFiles Folder & Theme Sync**
   - Automatically tracks the active folder viewed in RustyFiles (`rustyfiles.exe` window title + `%LOCALAPPDATA%\rustyfiles\folder_history.json`).
   - Live-watches `%APPDATA%\rustyfiles\settings.toml` (`theme`, `theme_folder`, `accent_color`, `font`) and parses full `[dark]`/`[light]` palettes from installed RustyFiles theme packs (`%APPDATA%\rustyfiles\themes\*\theme.toml`).
-  - Settings include **Auto / Dark / Light**, **Glass Surface** (`Obsidian` / `Frosted` / `Accent Tint`), installed theme pack swatches, **Match RustyFiles UI Font**, and **Animation Feel** (`Dynamic Island` / `Snappy` / `Reduced`).
+  - Settings include **Auto / Dark / Light**, full **Background Material** parity (`Auto (RF)`, `Mica`, `Mica Alt`, `Acrylic`, `Solid`, `HyperGlass`, `OLED Black`), **Pure Black Notch Island** toggle (MacBook-style `#000000`, zero edges, minimal indicators only), installed theme pack swatches, **Match RustyFiles UI Font**, and **Animation Feel** (`Dynamic Island` / `Snappy` / `Reduced`).
 - **Full VS Code–Style Source Control**
   - Merge Conflicts, Staged, Unstaged, and Untracked sections
   - Stage / Unstage / Discard individual files or in bulk (with optional confirmation)
@@ -42,7 +42,7 @@ Runs completely standalone alongside RustyFiles — zero fork needed — docking
 
 ## Install (Prebuilt Binary)
 
-1. Download **`hypergit-0.5.1-x64.zip`** (or `hypergit.exe`) from the [Releases](https://github.com/AS82mr/HyperGit/releases) page.
+1. Download **`hypergit-0.6.0-x64.zip`** (or `hypergit.exe`) from the [Releases](https://github.com/AS82mr/HyperGit/releases) page.
 2. Verify the SHA-256 checksum against `SHA256SUMS.txt` if desired.
 3. Run `hypergit.exe` (single-instance, ~36 MB RAM, zero console window).
 4. Optional launch flags:

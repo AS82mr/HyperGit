@@ -102,6 +102,7 @@ pub struct HyperGitView {
     scale: f32,
     palette: Palette,
     applied_dark: bool,
+    theme_version: u64,
     available_rf_themes: Vec<RfThemePreview>,
     tab: Tab,
     rig: IslandRig,
@@ -200,6 +201,7 @@ impl HyperGitView {
             suppress_click_until: Instant::now(),
             scale,
             applied_dark: palette.dark,
+            theme_version: 0,
             palette,
             available_rf_themes,
             tab: start_tab,
@@ -373,6 +375,7 @@ impl HyperGitView {
                 self.hwnd,
                 self.cfg.dock(),
                 false,
+                self.cfg.pure_black_notch,
                 self.orb_cx,
                 self.orb_cy,
                 self.cfg.pill_height_px,
@@ -397,6 +400,7 @@ impl HyperGitView {
             self.hwnd,
             DockMode::Float,
             true,
+            false,
             self.orb_cx,
             self.orb_cy,
             self.cfg.pill_height_px,
@@ -445,7 +449,16 @@ impl HyperGitView {
         self.orb_cy = ocy;
         self.clip_is_pill = true;
         platform::move_window_async(self.hwnd, wx, wy);
-        platform::set_island_clip_async(self.hwnd, target, false, ocx, ocy, self.cfg.pill_height_px, scale);
+        platform::set_island_clip_async(
+            self.hwnd,
+            target,
+            false,
+            self.cfg.pure_black_notch,
+            ocx,
+            ocy,
+            self.cfg.pill_height_px,
+            scale,
+        );
         cx.notify();
     }
 
@@ -526,12 +539,21 @@ impl HyperGitView {
         cx.notify();
     }
 
-    fn reload_theme_now(&mut self, cx: &mut Context<Self>) {
+    fn reload_theme_now(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        // Bump monotonic theme version so in-flight background polls can NEVER revert a user click!
+        self.theme_version = self.theme_version.wrapping_add(1);
         let next = theme::load_palette(&self.cfg);
         self.available_rf_themes = theme::list_rustyfiles_themes(next.dark);
-        if next != self.palette {
-            self.palette = next;
-            self.pending_theme_sync = true;
+        let mode_changed = next.dark != self.applied_dark;
+        self.palette = next;
+        if mode_changed {
+            self.applied_dark = self.palette.dark;
+            if let Some(w) = window {
+                Self::apply_kit_theme(self.palette.dark, Some(w), cx);
+                self.pending_theme_sync = false;
+            } else {
+                self.pending_theme_sync = true;
+            }
         }
         cx.notify();
     }
@@ -613,7 +635,7 @@ impl HyperGitView {
         cx.spawn(async move |this, cx| {
             let mut last_theme = Instant::now() - Duration::from_secs(10);
             loop {
-                let (cfg_snap, prev_root) = match this.update(cx, |v, _| (v.cfg.clone(), v.repo_root.clone())) {
+                let (cfg_snap, prev_root, theme_ver) = match this.update(cx, |v, _| (v.cfg.clone(), v.repo_root.clone(), v.theme_version)) {
                     Ok(x) => x,
                     Err(_) => break,
                 };
@@ -655,10 +677,13 @@ impl HyperGitView {
                     v.rebuild_flat_rows();
                     v.loading_repo = false;
                     if let Some((pal, themes)) = theme_update {
-                        v.available_rf_themes = themes;
-                        if pal != v.palette {
-                            v.palette = pal;
-                            v.pending_theme_sync = true;
+                        // Guard against stale async poll overwriting an explicit user theme click!
+                        if v.theme_version == theme_ver {
+                            v.available_rf_themes = themes;
+                            if pal != v.palette {
+                                v.palette = pal;
+                                v.pending_theme_sync = true;
+                            }
                         }
                     }
                     if changed_repo && v.tab == Tab::History {
@@ -1886,9 +1911,9 @@ impl HyperGitView {
         let p = self.palette.clone();
         let autostart = platform::is_autostart_enabled();
         let sync_label = if !self.cfg.sync_rustyfiles_theme {
-            format!("Manual · {}", p.active_theme_label)
+            format!("Manual · {} · {}", p.active_theme_label, p.active_material_label)
         } else if p.rf_found {
-            format!("Synced · {}", p.active_theme_label)
+            format!("Synced · {} · {}", p.active_theme_label, p.active_material_label)
         } else {
             "RustyFiles settings.toml not found".to_string()
         };
@@ -1928,8 +1953,8 @@ impl HyperGitView {
                                             .child(vec_icon(IconName::Palette, 14.0, p.accent))
                                             .child(div().text_size(px(12.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("RustyFiles Theme Sync")),
                                     )
-                                    .child(self.chip_btn("sync-theme-now", Some(IconName::RefreshCw), "Sync", true, false, cx.listener(|this, _, _, cx| {
-                                        this.reload_theme_now(cx);
+                                    .child(self.chip_btn("sync-theme-now", Some(IconName::RefreshCw), "Sync", true, false, cx.listener(|this, _, window, cx| {
+                                        this.reload_theme_now(Some(window), cx);
                                         this.toast("Synced theme with RustyFiles", true, false, cx);
                                     }))),
                             )
@@ -1962,10 +1987,10 @@ impl HyperGitView {
                                 "Auto-sync RustyFiles palette",
                                 Some("Live-watches settings.toml & accent color"),
                                 self.cfg.sync_rustyfiles_theme,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(|this, _, window, cx| {
                                     this.cfg.sync_rustyfiles_theme = !this.cfg.sync_rustyfiles_theme;
                                     config::save(&this.cfg);
-                                    this.reload_theme_now(cx);
+                                    this.reload_theme_now(Some(window), cx);
                                 }),
                             ))
                             .child(self.setting_toggle(
@@ -1973,13 +1998,26 @@ impl HyperGitView {
                                 "Match RustyFiles UI font",
                                 Some("Use RustyFiles' configured font family"),
                                 self.cfg.sync_rustyfiles_font,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(|this, _, window, cx| {
                                     this.cfg.sync_rustyfiles_font = !this.cfg.sync_rustyfiles_font;
                                     config::save(&this.cfg);
-                                    this.reload_theme_now(cx);
+                                    this.reload_theme_now(Some(window), cx);
                                 }),
                             ))
-                            // Mode Segmented Picker
+                            .child(self.setting_toggle(
+                                "set-notch-black",
+                                "Pure black notch island",
+                                Some("MacBook-style #000 pill, no edges, indicators only"),
+                                self.cfg.pure_black_notch,
+                                cx.listener(|this, _, _, cx| {
+                                    this.cfg.pure_black_notch = !this.cfg.pure_black_notch;
+                                    config::save(&this.cfg);
+                                    let label = if this.cfg.pure_black_notch { "Pure black notch enabled" } else { "Themed island restored" };
+                                    this.notify_toast(ToastKind::Info, label, "Hover or collapse to see the edge pill.", false, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            // Mode Segmented Picker (instant synchronous switch — zero hover retry!)
                             .child(
                                 div()
                                     .flex()
@@ -2019,62 +2057,105 @@ impl HyperGitView {
                                                     .text_color(if active { p.accent } else { p.text_dim })
                                                     .cursor_pointer()
                                                     .hover(move |s| if active { s } else { s.bg(hov) })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
                                                         this.cfg.theme_override = val.into();
                                                         config::save(&this.cfg);
-                                                        this.reload_theme_now(cx);
+                                                        this.reload_theme_now(Some(window), cx);
                                                     }))
                                                     .child(vec_icon(ic, 11.5, if active { p.accent } else { p.text_dim }))
                                                     .child(lbl)
                                             })),
                                     ),
                             )
-                            // Glass Surface Picker
+                            // Background Material Picker (full parity with RustyFiles + HyperGlass + OLED Black!)
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
                                     .gap(px(4.0))
-                                    .child(div().text_size(px(10.3)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("GLASS SURFACE"))
+                                    .child(div().text_size(px(10.3)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("BACKGROUND MATERIAL"))
                                     .child(
                                         div()
                                             .flex()
+                                            .flex_col()
                                             .gap(px(4.0))
                                             .p(px(3.0))
                                             .rounded(px(10.0))
                                             .bg(p.input_bg)
                                             .border_1()
                                             .border_color(p.border)
-                                            .children([
-                                                ("obsidian", "Obsidian"),
-                                                ("frosted", "Frosted"),
-                                                ("tinted", "Accent Tint"),
-                                            ].into_iter().map(|(val, lbl)| {
-                                                let active = self.cfg.glass_style == val;
-                                                let hov = p.surface_hover;
+                                            .child(
                                                 div()
-                                                    .id(ElementId::Name(format!("glass-{val}").into()))
-                                                    .flex_1()
-                                                    .py(px(5.0))
-                                                    .rounded(px(7.5))
-                                                    .bg(if active { p.tab_pill_bg } else { Hsla::from(rgba(0)) })
-                                                    .border_1()
-                                                    .border_color(if active { p.accent_border } else { Hsla::from(rgba(0)) })
                                                     .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .text_size(px(11.0))
-                                                    .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                                    .text_color(if active { p.accent } else { p.text_dim })
-                                                    .cursor_pointer()
-                                                    .hover(move |s| if active { s } else { s.bg(hov) })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.cfg.glass_style = val.into();
-                                                        config::save(&this.cfg);
-                                                        this.reload_theme_now(cx);
-                                                    }))
-                                                    .child(lbl)
-                                            })),
+                                                    .gap(px(4.0))
+                                                    .children([
+                                                        ("auto", "Auto (RF)"),
+                                                        ("mica", "Mica"),
+                                                        ("micaalt", "Mica Alt"),
+                                                        ("acrylic", "Acrylic"),
+                                                    ].into_iter().map(|(val, lbl)| {
+                                                        let active = self.cfg.glass_style == val;
+                                                        let hov = p.surface_hover;
+                                                        div()
+                                                            .id(ElementId::Name(format!("glass-{val}").into()))
+                                                            .flex_1()
+                                                            .py(px(5.0))
+                                                            .rounded(px(7.5))
+                                                            .bg(if active { p.tab_pill_bg } else { Hsla::from(rgba(0)) })
+                                                            .border_1()
+                                                            .border_color(if active { p.accent_border } else { Hsla::from(rgba(0)) })
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_size(px(10.6))
+                                                            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                                            .text_color(if active { p.accent } else { p.text_dim })
+                                                            .cursor_pointer()
+                                                            .hover(move |s| if active { s } else { s.bg(hov) })
+                                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                                this.cfg.glass_style = val.into();
+                                                                config::save(&this.cfg);
+                                                                this.reload_theme_now(Some(window), cx);
+                                                            }))
+                                                            .child(lbl)
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap(px(4.0))
+                                                    .children([
+                                                        ("solid", "Solid"),
+                                                        ("hyperglass", "HyperGlass"),
+                                                        ("oled", "OLED Black"),
+                                                    ].into_iter().map(|(val, lbl)| {
+                                                        let active = self.cfg.glass_style == val;
+                                                        let hov = p.surface_hover;
+                                                        div()
+                                                            .id(ElementId::Name(format!("glass-{val}").into()))
+                                                            .flex_1()
+                                                            .py(px(5.0))
+                                                            .rounded(px(7.5))
+                                                            .bg(if active { p.tab_pill_bg } else { Hsla::from(rgba(0)) })
+                                                            .border_1()
+                                                            .border_color(if active { p.accent_border } else { Hsla::from(rgba(0)) })
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .gap(px(4.0))
+                                                            .text_size(px(10.6))
+                                                            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                                            .text_color(if active { p.accent } else { p.text_dim })
+                                                            .cursor_pointer()
+                                                            .hover(move |s| if active { s } else { s.bg(hov) })
+                                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                                this.cfg.glass_style = val.into();
+                                                                config::save(&this.cfg);
+                                                                this.reload_theme_now(Some(window), cx);
+                                                            }))
+                                                            .child(lbl)
+                                                    })),
+                                            ),
                                     ),
                             )
                             // Installed Custom RustyFiles Theme Packs with Live Color Swatches
@@ -2095,15 +2176,15 @@ impl HyperGitView {
                                                 .flex()
                                                 .flex_wrap()
                                                 .gap(px(5.0))
-                                                .child(self.chip_btn("rf-th-auto", Some(IconName::Sparkles), follow_sub, self.cfg.rustyfiles_theme_pick == "auto", false, cx.listener(|this, _, _, cx| {
+                                                .child(self.chip_btn("rf-th-auto", Some(IconName::Sparkles), follow_sub, self.cfg.rustyfiles_theme_pick == "auto", false, cx.listener(|this, _, window, cx| {
                                                     this.cfg.rustyfiles_theme_pick = "auto".into();
                                                     config::save(&this.cfg);
-                                                    this.reload_theme_now(cx);
+                                                    this.reload_theme_now(Some(window), cx);
                                                 })))
-                                                .child(self.chip_btn("rf-th-none", None, "Default", self.cfg.rustyfiles_theme_pick == "none", false, cx.listener(|this, _, _, cx| {
+                                                .child(self.chip_btn("rf-th-none", None, "Default", self.cfg.rustyfiles_theme_pick == "none", false, cx.listener(|this, _, window, cx| {
                                                     this.cfg.rustyfiles_theme_pick = "none".into();
                                                     config::save(&this.cfg);
-                                                    this.reload_theme_now(cx);
+                                                    this.reload_theme_now(Some(window), cx);
                                                 })))
                                                 .children(self.available_rf_themes.iter().enumerate().map(|(i, th)| {
                                                     let folder = th.folder.clone();
@@ -2125,10 +2206,10 @@ impl HyperGitView {
                                                         .cursor_pointer()
                                                         .hover(move |s| if active { s } else { s.bg(hov).border_color(hov_bdr) })
                                                         .active(move |s| s.bg(act_bg))
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
                                                             this.cfg.rustyfiles_theme_pick = folder.clone();
                                                             config::save(&this.cfg);
-                                                            this.reload_theme_now(cx);
+                                                            this.reload_theme_now(Some(window), cx);
                                                         }))
                                                         .child(
                                                             div()
@@ -2335,7 +2416,7 @@ impl HyperGitView {
                                     .items_center()
                                     .justify_between()
                                     .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("HyperGit Native GPUI"))
-                                    .child(div().text_size(px(10.5)).text_color(p.text_muted).child("v0.5.1 · DX11 · 240Hz")),
+                                    .child(div().text_size(px(10.5)).text_color(p.text_muted).child("v0.6.0 · DX11 · 240Hz")),
                             )
                             .child(div().text_size(px(10.8)).text_color(p.text_dim).child("Toggle anytime with Ctrl+Alt+G. Rendered natively on rf-gpui DirectX 11."))
                             .child(
@@ -2393,16 +2474,27 @@ impl HyperGitView {
                     .h(px(56.0))
                     .bg(p.panel_header_tint),
             )
-            // Top 1px specular rim highlight
+            // Top 1px specular rim highlight (brighter double-rim in HyperGlass!)
             .child(
                 div()
                     .absolute()
                     .top_0()
-                    .left(px(24.0))
-                    .right(px(24.0))
-                    .h(px(1.0))
+                    .left(px(if p.is_hyperglass { 16.0 } else { 24.0 }))
+                    .right(px(if p.is_hyperglass { 16.0 } else { 24.0 }))
+                    .h(px(if p.is_hyperglass { 1.5 } else { 1.0 }))
                     .bg(p.specular_rim),
             )
+            .when(p.is_hyperglass, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left(px(20.0))
+                        .right(px(20.0))
+                        .h(px(1.0))
+                        .bg(p.inner_rim),
+                )
+            })
             // Top Header
             .child(
                 div()
@@ -3145,6 +3237,7 @@ impl Render for HyperGitView {
                     self.hwnd,
                     self.cfg.dock(),
                     false,
+                    self.cfg.pure_black_notch,
                     self.orb_cx,
                     self.orb_cy,
                     self.cfg.pill_height_px,
@@ -3266,19 +3359,21 @@ impl Render for HyperGitView {
         let w_clamped = w_raw.clamp(0.0, 1.0);
         let h_clamped = h_raw.clamp(0.0, 1.0);
 
+        let notch = self.cfg.pure_black_notch;
         let (pill_w, pill_h, pill_rad) = match dock {
             DockMode::Right | DockMode::Left => (
-                24.0 + 10.0 * pull.clamp(0.0, 1.15),
-                self.cfg.pill_height_px + 10.0 * pull.clamp(0.0, 1.15),
-                17.0,
+                (if notch { 22.0 } else { 24.0 }) + 10.0 * pull.clamp(0.0, 1.15),
+                (if notch { 92.0 } else { self.cfg.pill_height_px }) + 10.0 * pull.clamp(0.0, 1.15),
+                if notch { 13.0 } else { 17.0 },
             ),
             DockMode::Top => (
-                174.0 + 14.0 * pull.clamp(0.0, 1.15),
-                32.0 + 6.0 * pull.clamp(0.0, 1.15),
-                16.0,
+                (if notch { 122.0 } else { 174.0 }) + 12.0 * pull.clamp(0.0, 1.15),
+                (if notch { 30.0 } else { 32.0 }) + 5.0 * pull.clamp(0.0, 1.15),
+                if notch { 14.0 } else { 16.0 },
             ),
             DockMode::Float => {
-                let d = 56.0 + 5.0 * orb_hov.clamp(0.0, 1.1);
+                let base = if notch { 48.0 } else { 56.0 };
+                let d = base + 5.0 * orb_hov.clamp(0.0, 1.1);
                 (d, d, d * 0.5)
             }
         };
@@ -3325,7 +3420,10 @@ impl Render for HyperGitView {
             DockMode::Right => -12.0 * (1.0 - content_alpha),
             _ => 0.0,
         };
-        let pill_border = if w_clamped < 0.3 && flash_t > 0.1 {
+        let pure_collapsed = notch && w_clamped < 0.24;
+        let pill_border = if pure_collapsed {
+            Hsla::from(rgba(0))
+        } else if w_clamped < 0.3 && flash_t > 0.1 {
             p.ok
         } else if w_clamped > 0.3 {
             p.border_strong
@@ -3341,11 +3439,10 @@ impl Render for HyperGitView {
             .top(px(cap_top))
             .w(px(cur_w))
             .h(px(cur_h))
-            .bg(if w_clamped > 0.08 { p.panel_bg } else { p.pill_bg })
-            .border_1()
-            .border_color(pill_border)
+            .bg(if pure_collapsed { rgb(0x000000).into() } else if w_clamped > 0.08 { p.panel_bg } else { p.pill_bg })
+            .when(!pure_collapsed, |el| el.border_1().border_color(pill_border))
             .overflow_hidden()
-            .when(w_clamped > 0.25 || dock == DockMode::Float, |el| el.shadow_lg());
+            .when(!pure_collapsed && (w_clamped > 0.25 || dock == DockMode::Float), |el| el.shadow_lg());
 
         // Crisp flush corner rounding matching each dock edge (0px flat edge glued to screen!)
         capsule = match dock {
@@ -3397,27 +3494,29 @@ impl Render for HyperGitView {
                                     .flex_col()
                                     .items_center()
                                     .justify_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .right_0()
-                                            .top(px(24.0 - 6.0 * pull.clamp(0.0, 1.0)))
-                                            .bottom(px(24.0 - 6.0 * pull.clamp(0.0, 1.0)))
-                                            .w(px(bar_thick))
-                                            .rounded_l(px(3.0))
-                                            .bg(if flash_t > 0.1 { p.ok } else { p.accent }),
-                                    )
-                                    .child(vec_icon(IconName::GitBranch, 13.0, p.text))
+                                    .gap(px(if notch { 7.0 } else { 8.0 }))
+                                    .when(!notch, |el| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .right_0()
+                                                .top(px(24.0 - 6.0 * pull.clamp(0.0, 1.0)))
+                                                .bottom(px(24.0 - 6.0 * pull.clamp(0.0, 1.0)))
+                                                .w(px(bar_thick))
+                                                .rounded_l(px(3.0))
+                                                .bg(if flash_t > 0.1 { p.ok } else { p.accent }),
+                                        )
+                                    })
+                                    .child(vec_icon(IconName::GitBranch, if notch { 11.5 } else { 13.0 }, if notch && flash_t > 0.1 { p.ok } else if notch { rgba(0xFFFFFFD8).into() } else { p.text }))
                                     .when(total > 0, |b| {
                                         b.child(
                                             div()
-                                                .px(px(4.5))
+                                                .px(px(if notch { 3.5 } else { 4.5 }))
                                                 .py(px(0.5))
                                                 .rounded(px(99.0))
-                                                .bg(p.accent)
-                                                .text_color(p.accent_fg)
-                                                .text_size(px(9.0))
+                                                .bg(if notch { rgba(0xFFFFFF22).into() } else { p.accent })
+                                                .text_color(if notch { rgb(0xFFFFFF).into() } else { p.accent_fg })
+                                                .text_size(px(if notch { 8.5 } else { 9.0 }))
                                                 .font_weight(FontWeight::BOLD)
                                                 .child(if total > 99 { "99".into() } else { total.to_string() }),
                                         )
@@ -3430,81 +3529,87 @@ impl Render for HyperGitView {
                                     .flex_col()
                                     .items_center()
                                     .justify_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .left_0()
-                                            .top(px(24.0 - 6.0 * pull.clamp(0.0, 1.0)))
-                                            .bottom(px(24.0 - 6.0 * pull.clamp(0.0, 1.0)))
-                                            .w(px(bar_thick))
-                                            .rounded_r(px(3.0))
-                                            .bg(if flash_t > 0.1 { p.ok } else { p.accent }),
-                                    )
-                                    .child(vec_icon(IconName::GitBranch, 13.0, p.text))
+                                    .gap(px(if notch { 7.0 } else { 8.0 }))
+                                    .when(!notch, |el| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .top(px(24.0 - 6.0 * pull.clamp(0.0, 1.0)))
+                                                .bottom(px(24.0 - 6.0 * pull.clamp(0.0, 1.0)))
+                                                .w(px(bar_thick))
+                                                .rounded_r(px(3.0))
+                                                .bg(if flash_t > 0.1 { p.ok } else { p.accent }),
+                                        )
+                                    })
+                                    .child(vec_icon(IconName::GitBranch, if notch { 11.5 } else { 13.0 }, if notch && flash_t > 0.1 { p.ok } else if notch { rgba(0xFFFFFFD8).into() } else { p.text }))
                                     .when(total > 0, |b| {
                                         b.child(
                                             div()
-                                                .px(px(4.5))
+                                                .px(px(if notch { 3.5 } else { 4.5 }))
                                                 .py(px(0.5))
                                                 .rounded(px(99.0))
-                                                .bg(p.accent)
-                                                .text_color(p.accent_fg)
-                                                .text_size(px(9.0))
+                                                .bg(if notch { rgba(0xFFFFFF22).into() } else { p.accent })
+                                                .text_color(if notch { rgb(0xFFFFFF).into() } else { p.accent_fg })
+                                                .text_size(px(if notch { 8.5 } else { 9.0 }))
                                                 .font_weight(FontWeight::BOLD)
                                                 .child(if total > 99 { "99".into() } else { total.to_string() }),
                                         )
                                     })
                                     .child(div().w(px(5.5)).h(px(5.5)).rounded(px(99.0)).bg(status_dot))
                             })
-                            // Top edge horizontal Apple Dynamic Island pill!
+                            // Top edge horizontal MacBook Notch / Dynamic Island pill!
                             .when(dock == DockMode::Top, |c| {
                                 c.flex()
                                     .items_center()
                                     .justify_between()
-                                    .px(px(14.0))
+                                    .px(px(if notch { 16.0 } else { 14.0 }))
                                     .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .top_0()
-                                            .left(px(32.0 - 8.0 * pull.clamp(0.0, 1.0)))
-                                            .right(px(32.0 - 8.0 * pull.clamp(0.0, 1.0)))
-                                            .h(px(2.8))
-                                            .rounded_b(px(3.0))
-                                            .bg(if flash_t > 0.1 { p.ok } else { p.accent }),
-                                    )
+                                    .when(!notch, |el| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .left(px(32.0 - 8.0 * pull.clamp(0.0, 1.0)))
+                                                .right(px(32.0 - 8.0 * pull.clamp(0.0, 1.0)))
+                                                .h(px(2.8))
+                                                .rounded_b(px(3.0))
+                                                .bg(if flash_t > 0.1 { p.ok } else { p.accent }),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
                                             .gap(px(6.0))
                                             .min_w_0()
-                                            .child(vec_icon(IconName::GitBranch, 12.5, p.accent))
-                                            .child(div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).truncate().child(repo_short)),
+                                            .child(vec_icon(IconName::GitBranch, if notch { 12.5 } else { 12.5 }, if notch && flash_t > 0.1 { p.ok } else if notch { rgba(0xFFFFFFDF).into() } else { p.accent }))
+                                            .when(!notch, |el| {
+                                                el.child(div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).truncate().child(repo_short))
+                                            }),
                                     )
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.0))
+                                            .gap(px(if notch { 7.0 } else { 6.0 }))
                                             .when(total > 0, |b| {
                                                 b.child(
                                                     div()
                                                         .px(px(5.0))
                                                         .py(px(0.5))
                                                         .rounded(px(99.0))
-                                                        .bg(p.accent)
-                                                        .text_color(p.accent_fg)
-                                                        .text_size(px(9.2))
+                                                        .bg(if notch { rgba(0xFFFFFF22).into() } else { p.accent })
+                                                        .text_color(if notch { rgb(0xFFFFFF).into() } else { p.accent_fg })
+                                                        .text_size(px(9.0))
                                                         .font_weight(FontWeight::BOLD)
                                                         .child(if total > 99 { "99+".into() } else { total.to_string() }),
                                                 )
                                             })
-                                            .child(div().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(status_dot)),
+                                            .child(div().w(px(if notch { 6.5 } else { 6.0 })).h(px(if notch { 6.5 } else { 6.0 })).rounded(px(99.0)).bg(status_dot)),
                                     )
                             })
-                            // Floating mini circle orb (perfect for ultrawide / 4K monitors!)
+                            // Floating mini circle orb (pure black Dynamic Island dot when notch mode is ON!)
                             .when(dock == DockMode::Float, |c| {
                                 c.flex()
                                     .items_center()
@@ -3515,7 +3620,7 @@ impl Render for HyperGitView {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .child(vec_icon(IconName::GitBranch, 18.0, if flash_t > 0.1 { p.ok } else { p.text }))
+                                            .child(vec_icon(IconName::GitBranch, if notch { 16.0 } else { 18.0 }, if flash_t > 0.1 { p.ok } else if notch { rgba(0xFFFFFFE5).into() } else { p.text }))
                                             .when(total > 0, |b| {
                                                 b.child(
                                                     div()
@@ -3525,8 +3630,8 @@ impl Render for HyperGitView {
                                                         .px(px(4.5))
                                                         .py(px(0.5))
                                                         .rounded(px(99.0))
-                                                        .bg(p.accent)
-                                                        .text_color(p.accent_fg)
+                                                        .bg(if notch { rgba(0xFFFFFF28).into() } else { p.accent })
+                                                        .text_color(if notch { rgb(0xFFFFFF).into() } else { p.accent_fg })
                                                         .text_size(px(8.5))
                                                         .font_weight(FontWeight::BOLD)
                                                         .child(if total > 99 { "99".into() } else { total.to_string() }),

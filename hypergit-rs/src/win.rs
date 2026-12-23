@@ -344,6 +344,7 @@ pub mod platform {
         hwnd_raw: isize,
         dock: DockMode,
         dragging: bool,
+        notch_mode: bool,
         orb_cx_logical: f32,
         orb_cy_logical: f32,
         pill_h_logical: f32,
@@ -369,34 +370,36 @@ pub mod platform {
         } else {
             match dock {
                 DockMode::Right => {
-                    let pw = (48.0 * sc).round() as i32;
-                    let ph = ((pill_h_logical + 16.0) * sc).round() as i32;
-                    let rad = (18.0 * sc).round().max(8.0) as i32;
+                    let pw = ((if notch_mode { 36.0 } else { 48.0 }) * sc).round() as i32;
+                    let ph_l = if notch_mode { 104.0 } else { pill_h_logical + 16.0 };
+                    let ph = (ph_l * sc).round() as i32;
+                    let rad = ((if notch_mode { 14.0 } else { 18.0 }) * sc).round().max(8.0) as i32;
                     let cy = it + (orb_cy_logical * sc).round() as i32;
                     let top = (cy - ph / 2).max(0);
                     let bottom = (top + ph).min(win_h);
                     ((il + cl_w - pw).max(0), top, win_w + rad, bottom, rad)
                 }
                 DockMode::Left => {
-                    let pw = (48.0 * sc).round() as i32;
-                    let ph = ((pill_h_logical + 16.0) * sc).round() as i32;
-                    let rad = (18.0 * sc).round().max(8.0) as i32;
+                    let pw = ((if notch_mode { 36.0 } else { 48.0 }) * sc).round() as i32;
+                    let ph_l = if notch_mode { 104.0 } else { pill_h_logical + 16.0 };
+                    let ph = (ph_l * sc).round() as i32;
+                    let rad = ((if notch_mode { 14.0 } else { 18.0 }) * sc).round().max(8.0) as i32;
                     let cy = it + (orb_cy_logical * sc).round() as i32;
                     let top = (cy - ph / 2).max(0);
                     let bottom = (top + ph).min(win_h);
                     (-rad, top, (il + pw).min(win_w), bottom, rad)
                 }
                 DockMode::Top => {
-                    let pw = (196.0 * sc).round() as i32;
-                    let ph = (48.0 * sc).round() as i32;
-                    let rad = (20.0 * sc).round().max(10.0) as i32;
+                    let pw = ((if notch_mode { 136.0 } else { 196.0 }) * sc).round() as i32;
+                    let ph = ((if notch_mode { 38.0 } else { 48.0 }) * sc).round() as i32;
+                    let rad = ((if notch_mode { 15.0 } else { 20.0 }) * sc).round().max(10.0) as i32;
                     let cx = il + (orb_cx_logical * sc).round() as i32;
                     let left = (cx - pw / 2).max(0);
                     let right = (left + pw).min(win_w);
                     (left, -rad, right, (it + ph).min(win_h), rad)
                 }
                 DockMode::Float => {
-                    let diam = (70.0 * sc).round() as i32;
+                    let diam = ((if notch_mode { 56.0 } else { 70.0 }) * sc).round() as i32;
                     let rad = diam / 2;
                     let cx = il + (orb_cx_logical * sc).round() as i32;
                     let cy = it + (orb_cy_logical * sc).round() as i32;

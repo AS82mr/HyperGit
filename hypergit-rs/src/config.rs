@@ -43,9 +43,10 @@ pub struct Config {
     pub float_y: i32,                  // screen Y center for floating circle (-999999 = unset)
     pub sync_rustyfiles_theme: bool,
     pub sync_rustyfiles_font: bool,
+    pub pure_black_notch: bool,        // Pure #000000 MacBook-style notch with no edges & indicators only
     pub rustyfiles_theme_pick: String, // "auto" | "none" | folder name in %APPDATA%\rustyfiles\themes
     pub theme_override: String,        // "auto" | "dark" | "light"
-    pub glass_style: String,           // "obsidian" | "frosted" | "tinted"
+    pub glass_style: String,           // "auto" | "mica" | "micaalt" | "acrylic" | "solid" | "hyperglass" | "oled"
     pub motion_preset: String,         // "dynamic" | "snappy" | "reduced"
     pub hover_dwell_ms: u64,
     pub collapse_delay_ms: u64,
@@ -70,9 +71,10 @@ impl Default for Config {
             float_y: -999999,
             sync_rustyfiles_theme: true,
             sync_rustyfiles_font: false,
+            pure_black_notch: false,
             rustyfiles_theme_pick: "auto".into(),
             theme_override: "auto".into(),
-            glass_style: "obsidian".into(),
+            glass_style: "auto".into(),
             motion_preset: "dynamic".into(),
             hover_dwell_ms: 25,
             collapse_delay_ms: 340,
@@ -107,6 +109,13 @@ pub fn load() -> Config {
             if cfg.hover_dwell_ms >= 60 {
                 cfg.hover_dwell_ms = 25;
             }
+            // Migrate legacy v0.3–v0.5 surface names to RustyFiles material names
+            cfg.glass_style = match cfg.glass_style.as_str() {
+                "obsidian" => "micaalt".into(),
+                "frosted" => "acrylic".into(),
+                "tinted" => "hyperglass".into(),
+                _ => cfg.glass_style,
+            };
             return cfg;
         }
     }
