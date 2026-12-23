@@ -57,10 +57,19 @@ pub struct BranchInfo {
 
 #[derive(Clone, Debug)]
 pub struct CommitInfo {
+    pub hash: String,
     pub short: String,
     pub author: String,
     pub rel: String,
     pub subject: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct CommitFile {
+    pub status: char,
+    pub path: String,
+    #[allow(dead_code)]
+    pub old_path: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -464,7 +473,7 @@ pub fn checkout_branch(root: &str, branch: &str, create: bool) -> OpResult {
 
 pub fn get_log(root: &str, limit: usize) -> Vec<CommitInfo> {
     let arg_n = format!("-n{limit}");
-    let Ok(out) = run_git(&["log", &arg_n, "--pretty=format:%h\x1f%an\x1f%ar\x1f%s"], Some(root)) else {
+    let Ok(out) = run_git(&["log", &arg_n, "--pretty=format:%H\x1f%h\x1f%an\x1f%ar\x1f%s"], Some(root)) else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -473,19 +482,211 @@ pub fn get_log(root: &str, limit: usize) -> Vec<CommitInfo> {
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|ln| {
-            let parts: Vec<&str> = ln.splitn(4, '\x1f').collect();
-            if parts.len() == 4 {
+            let parts: Vec<&str> = ln.splitn(5, '\x1f').collect();
+            if parts.len() == 5 {
                 Some(CommitInfo {
-                    short: parts[0].into(),
-                    author: parts[1].into(),
-                    rel: parts[2].into(),
-                    subject: parts[3].into(),
+                    hash: parts[0].into(),
+                    short: parts[1].into(),
+                    author: parts[2].into(),
+                    rel: parts[3].into(),
+                    subject: parts[4].into(),
                 })
             } else {
                 None
             }
         })
         .collect()
+}
+
+/// Convert an HTTPS or SSH `origin` remote URL + full commit hash into a clickable web URL.
+/// Supports GitHub, GitLab, Bitbucket, Codeberg, Gitea, and Forgejo.
+pub fn commit_web_url(origin_url: &str, hash: &str) -> Option<String> {
+    let raw = origin_url.trim();
+    let h = hash.trim();
+    if raw.is_empty() || h.is_empty() {
+        return None;
+    }
+    let (host, path) = if let Some(rest) = raw.strip_prefix("ssh://") {
+        let rest = rest.split('@').last().unwrap_or(rest);
+        let (host_port, p) = rest.split_once('/')?;
+        let host = host_port.split(':').next().unwrap_or(host_port);
+        (host.to_string(), p.to_string())
+    } else if let Some(rest) = raw.strip_prefix("https://").or_else(|| raw.strip_prefix("http://")) {
+        let (auth_host, p) = rest.split_once('/')?;
+        let host_port = auth_host.split('@').last().unwrap_or(auth_host);
+        let host = host_port.split(':').next().unwrap_or(host_port);
+        (host.to_string(), p.to_string())
+    } else if let Some(at_pos) = raw.find('@') {
+        let after_at = &raw[at_pos + 1..];
+        let (host, p) = after_at.split_once(':')?;
+        (host.to_string(), p.to_string())
+    } else {
+        return None;
+    };
+
+    let clean_path = path
+        .trim_matches('/')
+        .trim_end_matches(".git")
+        .trim_end_matches('/');
+    if host.is_empty() || clean_path.is_empty() {
+        return None;
+    }
+    let host_low = host.to_ascii_lowercase();
+    let seg = if host_low.contains("gitlab") {
+        "/-/commit/"
+    } else if host_low.contains("bitbucket") {
+        "/commits/"
+    } else {
+        "/commit/"
+    };
+    Some(format!("https://{host}/{clean_path}{seg}{h}"))
+}
+
+pub fn get_commit_files(root: &str, hash: &str) -> Vec<CommitFile> {
+    let Ok(out) = run_git(&["diff-tree", "--no-commit-id", "--name-status", "-r", "-M", "--root", hash], Some(root)) else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|ln| {
+            let trimmed = ln.trim_end_matches('\r');
+            if trimmed.is_empty() {
+                return None;
+            }
+            let parts: Vec<&str> = trimmed.split('\t').collect();
+            let code = parts.first()?.trim();
+            let ch = code.chars().next()?;
+            match ch {
+                'R' if parts.len() >= 3 => Some(CommitFile {
+                    status: 'R',
+                    path: parts[2].to_string(),
+                    old_path: Some(parts[1].to_string()),
+                }),
+                'C' if parts.len() >= 3 => Some(CommitFile {
+                    status: 'A',
+                    path: parts[2].to_string(),
+                    old_path: Some(parts[1].to_string()),
+                }),
+                _ if parts.len() >= 2 => Some(CommitFile {
+                    status: ch,
+                    path: parts[1].to_string(),
+                    old_path: None,
+                }),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+pub fn get_commit_file_diff(root: &str, hash: &str, path: &str) -> String {
+    match run_git(&["show", "--no-color", "--format=", "--unified=4", hash, "--", path], Some(root)) {
+        Ok(o) if o.status.success() => {
+            let txt = String::from_utf8_lossy(&o.stdout);
+            if txt.trim().is_empty() {
+                "Binary or empty diff.".into()
+            } else {
+                txt.chars().take(120_000).collect()
+            }
+        }
+        _ => "Could not compute commit file diff.".into(),
+    }
+}
+
+fn run_git_apply_reverse(root: &str, patch: &[u8], three_way: bool) -> Result<(), String> {
+    use std::io::Write;
+    let mut cmd = Command::new(find_git_exe());
+    cmd.arg("-c").arg("core.quotepath=false").arg("apply").arg("-R");
+    if three_way {
+        cmd.arg("--3way");
+    }
+    cmd.arg("-")
+        .current_dir(root)
+        .env("LC_ALL", "C.UTF-8")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(patch);
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Err(if !err.is_empty() { err } else if !stdout.is_empty() { stdout } else { "Failed to reverse-apply patch.".into() })
+    }
+}
+
+/// Surgically revert a single file's changes from an older commit into the working tree
+/// (kept unstaged so you can review, commit, or discard cleanly).
+pub fn revert_commit_file(root: &str, hash: &str, path: &str, status: char) -> OpResult {
+    let short = &hash[..7.min(hash.len())];
+    let ok_msg = format!("Reverted {path} from {short}");
+
+    // Step A & B: Capture binary-safe patch and reverse-apply into working tree
+    let patch_out = match run_git(&["show", "--no-color", "--format=", "--binary", hash, "--", path], Some(root)) {
+        Ok(o) if o.status.success() => o.stdout,
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            return OpResult::err(if err.is_empty() { "Could not read commit patch.".into() } else { err }, false);
+        }
+        Err(e) => return OpResult::err(e.to_string(), false),
+    };
+
+    if !patch_out.is_empty() && run_git_apply_reverse(root, &patch_out, false).is_ok() {
+        return OpResult::ok(ok_msg);
+    }
+
+    // Step C: If `hash` is the latest commit touching `path`, restore directly from `<hash>^` (or delete if newly added)
+    let latest_touch = run_git(&["log", "-n", "1", "--format=%H", "--", path], Some(root))
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+
+    if !latest_touch.is_empty() && (latest_touch == hash || latest_touch.starts_with(hash) || hash.starts_with(&latest_touch)) {
+        let parent_ref = format!("{hash}^");
+        let has_parent = run_git(&["rev-parse", "--verify", &parent_ref], Some(root))
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if status == 'A' {
+            let full = Path::new(root).join(path);
+            if full.exists() {
+                if let Err(e) = std::fs::remove_file(&full) {
+                    return OpResult::err(format!("Could not remove {path}: {e}"), false);
+                }
+                return OpResult::ok(ok_msg);
+            }
+        } else if has_parent {
+            let res = run_git(&["restore", "--source", &parent_ref, "--worktree", "--", path], Some(root));
+            return to_op(res, &ok_msg);
+        }
+    }
+
+    // Step D: Fallback to 3-way reverse apply for older commits where adjacent lines moved
+    if !patch_out.is_empty() {
+        match run_git_apply_reverse(root, &patch_out, true) {
+            Ok(()) => return OpResult::ok(ok_msg),
+            Err(e) => return OpResult::err(format!("Could not cleanly revert {path}: {e}"), false),
+        }
+    }
+
+    OpResult::err(format!("No revertible diff found for {path} in {short}."), false)
+}
+
+pub fn revert_commit(root: &str, hash: &str) -> OpResult {
+    let short = &hash[..7.min(hash.len())];
+    to_op(run_git(&["revert", "--no-edit", hash], Some(root)), &format!("Reverted commit {short}"))
 }
 
 pub fn get_stashes(root: &str) -> Vec<StashInfo> {

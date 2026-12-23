@@ -1,80 +1,117 @@
+<div align="center">
+
 # HyperGit
 
-A **240 Hz native Rust + GPUI (`rf-gpui` DirectX 11)** Dynamic Island Source Control companion add-on for **[RustyFiles](https://github.com/gelenmedya/rustyfiles)**.
+**A 240 Hz native Rust + DirectX 11 Dynamic Island Source Control add-on for [RustyFiles](https://github.com/gelenmedya/rustyfiles).**
 
-Runs completely standalone alongside RustyFiles — zero fork needed — docking smoothly on any edge of your monitor or floating as a compact circular mini-island on ultrawide/4K displays.
+Standalone, borderless, spring-animated Git workflow that snaps flush to any monitor edge — or floats as a minimal orb on ultrawide and 4K displays.
+
+[![Release](https://img.shields.io/github/v/release/AS82mr/HyperGit?style=flat-square&color=00B7C3&label=release)](https://github.com/AS82mr/HyperGit/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-windows--x64-1e293b?style=flat-square)](https://github.com/AS82mr/HyperGit/releases)
+[![Engine](https://img.shields.io/badge/UI-rf--gpui%20%C2%B7%20DX11%20%C2%B7%20240Hz-0e7490?style=flat-square)](https://github.com/gelenmedya/rf-gpui)
+[![License](https://img.shields.io/badge/license-MIT-334155?style=flat-square)](LICENSE)
+
+<br />
+
+<img src="assets/hero-changes.png" alt="HyperGit expanded Source Control sidebar" width="420" />
+
+</div>
 
 ---
 
-## Highlights
+## Showcase
 
-- **Butter-Smooth 240 Hz Dynamic Island Motion**
-  - Built on RustyFiles' own [`gelenmedya/rf-gpui`](https://github.com/gelenmedya/rf-gpui) DirectX 11 engine with unthrottled display-rate rendering (`inactive_frame_interval: None`).
-  - **Closed-form analytic damped springs** (`src/spring.rs`) — identical silky physics at 60 / 144 / 240 Hz with velocity-preserving mid-flight reversals.
-  - Staggered horizontal bloom + vertical liquid stretch, magnetic edge pull, sliding segmented tabs with directional crossfades, animated slide-over diff drawer, virtualized `uniform_list` file scrolling, and crisp bundled Lucide SVG icons.
-  - Zero invisible 1px Windows 11 DWM border (`WS_POPUP`, `DWMWA_BORDER_COLOR = NONE`, `DWMWA_NCRENDERING_POLICY = DISABLED`, tight `SetWindowRgn` click-through mask).
-- **Drag & Drop Anywhere + Magnetic Edge Snapping**
-  - Grab the **collapsed pill/circle** or the **6-dot header grip** and drag anywhere across single, ultrawide, or multi-monitor setups:
-    - **Right Edge** (`0 px` flush vertical capsule, hover to expand)
-    - **Left Edge** (`0 px` flush vertical capsule, hover to expand)
-    - **Top Edge** (`0 px` flush horizontal Dynamic Island notch, hover to expand)
-    - **Floating Circle** (compact `56×56` orb anywhere mid-screen — hover glows, click expands, drag moves/snaps!)
-  - Live directional snap preview (`SNAP L` / `SNAP R` / `TOP` / `FLOAT`) and persistent placement across restarts.
-- **Rewarding Push & Commit Notifications**
-  - Spring-bounced floating banners with distinct `Commit`, `CleanTree`, `Push`, `Success`, `Info`, and `Error` states.
-  - Radiating pulse halo ring, 10-particle radial sparkle burst, live shrinking countdown progress bar, and an emerald pulse flash on the collapsed pill/orb.
-- **Live RustyFiles Folder & Theme Sync**
-  - Automatically tracks the active folder viewed in RustyFiles (`rustyfiles.exe` window title + `%LOCALAPPDATA%\rustyfiles\folder_history.json`).
-  - Live-watches `%APPDATA%\rustyfiles\settings.toml` (`theme`, `theme_folder`, `accent_color`, `font`) and parses full `[dark]`/`[light]` palettes from installed RustyFiles theme packs (`%APPDATA%\rustyfiles\themes\*\theme.toml`).
-  - Settings include **Auto / Dark / Light**, full **Background Material** parity (`Auto (RF)`, `Mica`, `Mica Alt`, `Acrylic`, `Solid`, `HyperGlass`, `OLED Black`), **Pure Black Notch Island** toggle (MacBook-style `#000000`, zero edges, minimal indicators only), installed theme pack swatches, **Match RustyFiles UI Font**, and **Animation Feel** (`Dynamic Island` / `Snappy` / `Reduced`).
-- **Full VS Code–Style Source Control**
-  - Merge Conflicts, Staged, Unstaged, and Untracked sections
-  - Stage / Unstage / Discard individual files or in bulk (with optional confirmation)
-  - Quick Commit, Amend, Commit & Push (`Ctrl+Enter` / `Ctrl+Shift+Enter`), Pull, Push (auto `--set-upstream`), Fetch, Undo Last Commit
-  - Syntax-colored slide-over Diff Viewer (including untracked files)
-  - Branch switcher & creator, recent commit history, Stash push/pop/drop, and 1-click `git init`
-- **Solid GitHub Account Linking (Zero Password Prompts)**
-  - Uses **Git Credential Manager** (Windows Credential Manager encrypted vault) — never writes plaintext credentials.
-  - Detects when `credential.helper=store` overrides GCM and offers a 1-click **Use Secure Vault** switch + plaintext `~/.git-credentials` archiver.
-  - Browser OAuth login, multi-account default or per-repo binding, direct-to-vault PAT entry, non-interactive **Test Auth** (`git ls-remote`), SSH key detection & **Test SSH**, 1-click **SSH → HTTPS** converter, and commit identity editor.
+<table>
+  <tr>
+    <td align="center" width="58%">
+      <img src="assets/history-hold-diff.png" alt="History commit accordion with center-screen hold-to-preview diff" /><br />
+      <sub><b>History Accordion & Hold-to-Preview Diff</b> — Expand any older commit, revert a single file, click hashes to open on the web, or hold <b>Diff</b> to inspect &amp; scroll center-screen.</sub>
+    </td>
+    <td align="center" width="42%">
+      <img src="assets/themes-studio.png" alt="Appearance, Honest Surface Styles & Custom Theme Studio" /><br />
+      <sub><b>Theme Sync &amp; Custom Theme Studio</b> — Mirror RustyFiles theme packs or run completely standalone with built-in presets, custom <code>theme.toml</code> themes, and 5 honest surface finishes.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2">
+      <img src="assets/notch-and-orb.png" alt="Pure Black MacBook Notch, Floating Circle Orb, and Right Edge Capsule" width="94%" /><br />
+      <sub><b>4-Mode Drag &amp; Snap</b> — Dock flush to the <b>Top</b> (MacBook-style Pure Black Notch), <b>Right</b>, <b>Left</b>, or drop mid-screen as a <b>Floating Circle Orb</b>.</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## What's Inside
+
+### Butter-Smooth 240 Hz Dynamic Island Motion
+- Powered by RustyFiles' own [`rf-gpui`](https://github.com/gelenmedya/rf-gpui) DirectX 11 renderer with unthrottled display-rate frames (`inactive_frame_interval: None`).
+- **Closed-form analytic damped springs** (`src/spring.rs`) — identical fluid physics across 60 / 144 / 240 Hz with velocity-preserving mid-flight reversals.
+- Zero invisible Windows 11 DWM border (`WS_POPUP`, `DWMWA_BORDER_COLOR = NONE`, `DWMWA_NCRENDERING_POLICY = DISABLED`, tight `SetWindowRgn` click-through mask), razor-clean rounded corners with zero edge bleed.
+- Virtualized `uniform_list` file list stays instant even on repos with thousands of modified files.
+- Celebratory `Commit`, `CleanTree`, and `Push` notifications with expanding pulse halo, radial sparkle burst, shrinking countdown bar, and a pill flash.
+
+### History Inspector, Per-File Revert & Hold-to-Preview Diff
+- **Click any commit** to smoothly slide down an accordion listing every file added, modified, deleted, or renamed in that commit.
+- **Per-file revert** (`Undo`) surgically undoes just that file's changes from an older commit into your working tree (left unstaged so you can review before committing) — or revert the entire commit from the accordion header.
+- **Hold-to-Preview center-screen diff**: hold left-click on any `Diff` eye button (in History or Changes) to bloom open a centered non-activating diff viewer; **roll the scroll wheel** while holding to inspect up &amp; down; **release the mouse button** anywhere on screen to smoothly close it.
+- **Click any commit hash or external-link icon** to open that exact commit in your default browser (GitHub, GitLab, Bitbucket, Codeberg, Gitea, and Forgejo HTTPS &amp; SSH remotes supported).
+
+### 4-Way Drag &amp; Drop + Pure Black Notch
+- Grab the collapsed pill/orb or the header grip handle and drag across single, ultrawide, or multi-monitor setups:
+  - **Right / Left Edge** — `0 px` flush vertical capsule (hover to expand)
+  - **Top Edge** — `0 px` flush horizontal Dynamic Island notch (hover to expand)
+  - **Floating Circle** — compact orb anywhere mid-screen (hover glows, click expands, drag moves/snaps)
+- Toggle **Pure Black Notch Island** for a `#000000` MacBook-style pill with zero borders and minimal indicators only.
+
+### Honest Surface Styles, RustyFiles Theme Sync &amp; Standalone Custom Themes
+- **5 distinct HyperGit surface finishes** (no fake copied backdrop names): `Obsidian`, `Frosted`, `Tint`, `Solid`, and `OLED`.
+- **Single-switch RustyFiles Sync**: mirrors Dark/Light/System mode, installed theme pack (`%APPDATA%\rustyfiles\themes\*\theme.toml`), accent color, and UI font 1:1 from `%APPDATA%\rustyfiles\settings.toml`.
+- **Runs great with or without RustyFiles**: ships with 4 built-in themes (`Default`, `Midnight`, `Amber`, `Emerald`) plus an inline **Custom Theme Studio** that saves editable/shareable `theme.toml` packs to `%APPDATA%\hypergit\themes\`.
+
+### Full Source Control &amp; Encrypted GitHub Sign-In
+- Merge Conflicts, Staged, Unstaged, and Untracked sections; stage/unstage/discard individually or in bulk (optional confirm guard).
+- Commit, Amend, Commit &amp; Push (`Ctrl+Enter` / `Ctrl+Shift+Enter`), Pull, Push (auto `--set-upstream`), Fetch, Undo Last Commit, branch switcher/creator, stashes, and 1-click `git init`.
+- Uses **Git Credential Manager** (Windows Credential Manager encrypted vault) — never stores plaintext passwords. Detects `credential.helper=store` overrides with a 1-click fix, supports browser OAuth, multi-account default or per-repo binding, direct-to-vault PAT entry, non-interactive **Test Auth**, SSH key detection, and 1-click **SSH → HTTPS** conversion.
 
 ---
 
 ## Install (Prebuilt Binary)
 
-1. Download **`hypergit-0.6.0-x64.zip`** (or `hypergit.exe`) from the [Releases](https://github.com/AS82mr/HyperGit/releases) page.
-2. Verify the SHA-256 checksum against `SHA256SUMS.txt` if desired.
-3. Run `hypergit.exe` (single-instance, ~36 MB RAM, zero console window).
-4. Optional launch flags:
+1. Download **`hypergit-0.7.0-x64.zip`** (or `hypergit.exe`) from [Releases](https://github.com/AS82mr/HyperGit/releases/latest).
+2. Optional: verify the SHA-256 hash against `SHA256SUMS.txt`.
+3. Launch `hypergit.exe` (single-instance, ~36 MB RAM, zero console window).
+4. Optional CLI flags:
    ```powershell
    hypergit.exe --path "C:\path\to\repo" --show
    hypergit.exe --accounts
    hypergit.exe --hidden
    ```
 
-## Shortcuts & Controls
+## Shortcuts &amp; Controls
 
 | Action | Shortcut / Gesture |
 | :--- | :--- |
 | Expand docked island | Hover edge pill (`Right` / `Left` / `Top`) or click |
 | Expand floating orb | Click circle (hover glows) |
-| Move / snap anywhere | Drag collapsed pill/circle or header grip handle |
+| Move / snap anywhere | Drag collapsed pill/orb or header grip handle |
+| Hold-to-preview diff | Hold LMB on **Diff** eye button + scroll wheel; release to close |
+| Open commit on web | Click commit hash badge or external-link icon |
 | Toggle from anywhere | `Ctrl + Alt + G` |
 | Close popover / diff / collapse | `Esc` |
 | Quick Commit | `Ctrl + Enter` |
-| Commit & Push | `Ctrl + Shift + Enter` |
+| Commit &amp; Push | `Ctrl + Shift + Enter` |
 
 ## Build from Source
 
-Requires Rust (`stable-x86_64-pc-windows-msvc`), MSVC build tools + Windows SDK `10.0.26100` (for `d3dcompiler_47` / DirectX 11 shaders), and Git for Windows:
+Requires Rust (`stable-x86_64-pc-windows-msvc`), MSVC build tools + Windows SDK `10.0.26100` (DirectX 11 shader compilation), and Git for Windows:
 
 ```powershell
 cd hypergit-rs
 cargo build --release
 ```
 
-Output binary: `hypergit-rs/target/release/hypergit.exe`.
-(Or use `hypergit-rs/build.ps1 -Mode release` if using a portable LLVM + `xwin` toolchain.)
+Output: `hypergit-rs/target/release/hypergit.exe` (or run `hypergit-rs/build.ps1 -Mode release` when using a portable LLVM + `xwin` toolchain).
 
 ## RustyFiles Add-on Integration
 

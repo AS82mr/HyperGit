@@ -24,13 +24,14 @@ pub mod platform {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_LBUTTON,
     };
+    use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CS_DROPSHADOW, GCL_STYLE, GWL_EXSTYLE, GWL_STYLE, GetClassLongPtrW, GetClientRect, GetCursorPos,
         GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW,
-        SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
         SystemParametersInfoW, WM_HOTKEY, WS_BORDER, WS_CAPTION, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_APPWINDOW,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
         WS_THICKFRAME,
     };
     use windows::core::PCWSTR;
@@ -143,12 +144,41 @@ pub mod platform {
         }
     }
 
+    /// Windows' own app-mode (`AppsUseLightTheme`) so RustyFiles' `theme = "system"` resolves 1:1.
+    pub fn apps_use_light_theme() -> bool {
+        unsafe {
+            let key_w: Vec<u16> = OsStr::new(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+            let val_w: Vec<u16> = OsStr::new("AppsUseLightTheme").encode_wide().chain(Some(0)).collect();
+            let mut hkey = Default::default();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(key_w.as_ptr()), Some(0), KEY_READ, &mut hkey).is_err() {
+                return false;
+            }
+            let mut data = 0u32;
+            let mut sz = 4u32;
+            let ok = RegQueryValueExW(
+                hkey,
+                PCWSTR(val_w.as_ptr()),
+                None,
+                None,
+                Some(&mut data as *mut u32 as *mut u8),
+                Some(&mut sz),
+            )
+            .is_ok();
+            let _ = RegCloseKey(hkey);
+            ok && data != 0
+        }
+    }
+
     pub fn is_left_mouse_down() -> bool {
         unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16) & 0x8000 != 0 }
     }
 
     enum WinCmd {
         InitIsland { hwnd: isize, dock: DockMode, dock_frac: f32, float_x: i32, float_y: i32 },
+        InitPopup { hwnd: isize, center_x: i32, center_y: i32, logical_w: f32, logical_h: f32, scale: f32 },
         Move { hwnd: isize, x: i32, y: i32 },
         SetRegion { hwnd: isize, left: i32, top: i32, right: i32, bottom: i32, radius: i32 },
         ClearRegion { hwnd: isize, activate: bool },
@@ -184,6 +214,9 @@ pub mod platform {
         match cmd {
             WinCmd::InitIsland { hwnd, dock, dock_frac, float_x, float_y } => {
                 init_island_sync(hwnd, dock, dock_frac, float_x, float_y);
+            }
+            WinCmd::InitPopup { hwnd, center_x, center_y, logical_w, logical_h, scale } => {
+                init_popup_sync(hwnd, center_x, center_y, logical_w, logical_h, scale);
             }
             WinCmd::Move { hwnd, x, y } => {
                 if hwnd != 0 {
@@ -327,6 +360,64 @@ pub mod platform {
             let bottom = (wr.bottom - (pt.y + cr.bottom)).max(0);
             (left, top, right, bottom)
         }
+    }
+
+    /// Configure a centered borderless topmost hold-to-preview popup with `WS_EX_NOACTIVATE`
+    /// so it NEVER steals focus from the held button on the main HyperGit island.
+    pub fn init_popup_sync(hwnd_raw: isize, center_x: i32, center_y: i32, logical_w: f32, logical_h: f32, scale: f32) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        unsafe {
+            let h = HWND(hwnd_raw as *mut _);
+            let frame_bits = WS_CAPTION.0
+                | WS_BORDER.0
+                | WS_DLGFRAME.0
+                | WS_THICKFRAME.0
+                | WS_SYSMENU.0
+                | WS_MINIMIZEBOX.0
+                | WS_MAXIMIZEBOX.0;
+            let st = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+            let new_st = (st & !frame_bits) | WS_POPUP.0 | WS_CLIPSIBLINGS.0;
+
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+            let new_ex = (ex | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0)
+                & !(WS_EX_APPWINDOW.0 | WS_EX_WINDOWEDGE.0);
+
+            if new_st != st {
+                SetWindowLongPtrW(h, GWL_STYLE, new_st as isize);
+            }
+            if new_ex != ex {
+                SetWindowLongPtrW(h, GWL_EXSTYLE, new_ex as isize);
+            }
+
+            let cls = GetClassLongPtrW(h, GCL_STYLE);
+            if (cls as u32) & CS_DROPSHADOW.0 != 0 {
+                SetClassLongPtrW(h, GCL_STYLE, ((cls as u32) & !CS_DROPSHADOW.0) as isize);
+            }
+
+            let set_u32 = |attr: i32, val: u32| {
+                let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(attr), &val as *const u32 as *const _, 4);
+            };
+            set_u32(DWMWA_WINDOW_CORNER_PREFERENCE_ID, DWMWCP_DONOTROUND.0 as u32);
+            set_u32(DWMWA_BORDER_COLOR_ID, DWMWA_COLOR_NONE);
+            set_u32(DWMWA_NCRENDERING_POLICY_ID, DWMNCRP_DISABLED.0 as u32);
+            set_u32(DWMWA_EXCLUDED_FROM_PEEK_ID, 1);
+
+            let (wa_l, wa_t, wa_r, wa_b) = work_area_for_point(center_x, center_y);
+            let wa_w = (wa_r - wa_l).max(320);
+            let wa_h = (wa_b - wa_t).max(240);
+            let sc = scale.max(0.5);
+            let tw = ((logical_w * sc).round() as i32).min(wa_w - 40).max(300);
+            let th = ((logical_h * sc).round() as i32).min(wa_h - 40).max(220);
+            let wx = wa_l + (wa_w - tw) / 2;
+            let wy = wa_t + (wa_h - th) / 2;
+            let _ = SetWindowPos(h, Some(HWND_TOPMOST), wx, wy, tw, th, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+    }
+
+    pub fn init_popup_async(hwnd_raw: isize, center_x: i32, center_y: i32, logical_w: f32, logical_h: f32, scale: f32) {
+        let _ = worker().send(WinCmd::InitPopup { hwnd: hwnd_raw, center_x, center_y, logical_w, logical_h, scale });
     }
 
     pub fn init_island_async(hwnd_raw: isize, dock: DockMode, dock_frac: f32, float_x: i32, float_y: i32) {
@@ -479,6 +570,26 @@ pub mod platform {
             return false;
         }
         Command::new("explorer.exe").arg(dir).spawn().is_ok()
+    }
+
+    pub fn open_url(url: &str) -> bool {
+        let u = url.trim();
+        if !(u.starts_with("https://") || u.starts_with("http://")) {
+            return false;
+        }
+        let verb: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let target: Vec<u16> = OsStr::new(u).encode_wide().chain(Some(0)).collect();
+        unsafe {
+            let h = ShellExecuteW(
+                None,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(target.as_ptr()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            );
+            (h.0 as isize) > 32
+        }
     }
 
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";

@@ -11,6 +11,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 mod auth;
 mod config;
+mod diff_popup;
 mod git;
 mod spring;
 mod theme;
@@ -118,8 +119,12 @@ fn main() {
             let view_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<view::HyperGitView>>>> =
                 std::rc::Rc::new(std::cell::RefCell::new(None));
             let view_slot_open = view_slot.clone();
+            let main_win_id: std::rc::Rc<std::cell::Cell<Option<WindowId>>> =
+                std::rc::Rc::new(std::cell::Cell::new(None));
+            let main_win_id_open = main_win_id.clone();
 
             let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+                main_win_id_open.set(Some(Window::window_handle(window).window_id()));
                 let hwnd_raw = window
                     .window_handle()
                     .ok()
@@ -201,6 +206,16 @@ fn main() {
                             let now = Instant::now();
                             let scale = window.scale_factor();
                             let lmb = win::platform::is_left_mouse_down();
+
+                            // ---- 0. Active Hold-to-Preview diff popup: release LMB anywhere to dismiss! ----
+                            if v.is_hold_preview_active() {
+                                if !lmb {
+                                    v.end_hold_preview(cx);
+                                }
+                                enter_since = None;
+                                leave_since = None;
+                                return;
+                            }
 
                             // ---- 1. Handle armed drag (distinguishes click vs drag with 6px threshold) ----
                             if let Some((sx, sy)) = v.drag_armed {
@@ -389,9 +404,12 @@ fn main() {
             })
             .detach();
 
-            cx.on_window_closed(move |cx, _| {
-                stop.store(true, Ordering::Relaxed);
-                cx.quit();
+            let main_win_id_close = main_win_id.clone();
+            cx.on_window_closed(move |cx, closed_id| {
+                if main_win_id_close.get() == Some(closed_id) {
+                    stop.store(true, Ordering::Relaxed);
+                    cx.quit();
+                }
             })
             .detach();
         });

@@ -10,9 +10,10 @@ use gpui_kit::*;
 
 use crate::auth::{self, AuthStatus};
 use crate::config::{self, Config, DockMode};
-use crate::git::{self, BranchInfo, CommitInfo, FileItem, FileSection, OpResult, RepoStatus, StashInfo};
+use crate::diff_popup::{HoldDiffView, POPUP_H, POPUP_W};
+use crate::git::{self, BranchInfo, CommitFile, CommitInfo, FileItem, FileSection, OpResult, RepoStatus, StashInfo};
 use crate::spring::{IslandRig, MotionPreset};
-use crate::theme::{self, Palette, RfThemePreview};
+use crate::theme::{self, Palette, ThemeEntry, ThemeSource};
 use crate::tracker::{RecentRepo, RustyFilesTracker};
 use crate::win::platform;
 
@@ -73,9 +74,31 @@ enum ConfirmAction {
     DiscardFile { path: String, untracked: bool },
     DiscardAll,
     UndoCommit,
+    RevertCommitFile { hash: String, path: String, status: char },
+    RevertCommit { hash: String },
     LogoutAccount(String),
     ArchivePlaintext,
     DropStash(String),
+}
+
+fn display_path(raw: &str) -> String {
+    if let Some(home) = dirs::home_dir() {
+        let hs = home.to_string_lossy();
+        let hs_clean = hs.trim_end_matches(['\\', '/']);
+        if !hs_clean.is_empty() && raw.len() >= hs_clean.len() {
+            let prefix = &raw[..hs_clean.len()];
+            if prefix.eq_ignore_ascii_case(hs_clean) {
+                let rest = &raw[hs_clean.len()..];
+                if rest.is_empty() {
+                    return "~".to_string();
+                }
+                if rest.starts_with('\\') || rest.starts_with('/') {
+                    return format!("~{rest}");
+                }
+            }
+        }
+    }
+    raw.to_string()
 }
 
 fn vec_icon(name: IconName, sz: f32, color: Hsla) -> AnyElement {
@@ -103,7 +126,8 @@ pub struct HyperGitView {
     palette: Palette,
     applied_dark: bool,
     theme_version: u64,
-    available_rf_themes: Vec<RfThemePreview>,
+    available_themes: Vec<ThemeEntry>,
+    theme_creator_open: bool,
     tab: Tab,
     rig: IslandRig,
     clip_is_pill: bool,
@@ -120,6 +144,9 @@ pub struct HyperGitView {
     recent_repos: Vec<RecentRepo>,
     branches: Vec<BranchInfo>,
     commits: Vec<CommitInfo>,
+    expanded_commit: Option<String>,
+    expanded_commit_files: Vec<CommitFile>,
+    loading_commit_files: bool,
     stashes: Vec<StashInfo>,
     auth: AuthStatus,
 
@@ -132,6 +159,9 @@ pub struct HyperGitView {
     pending_clear_commit: bool,
     pending_seed_identity: bool,
     pending_theme_sync: bool,
+    hold_preview_active: bool,
+    hold_preview_gen: u64,
+    hold_popup: Option<WindowHandle<HoldDiffView>>,
 
     commit_input: Entity<InputState>,
     branch_input: Entity<InputState>,
@@ -141,6 +171,9 @@ pub struct HyperGitView {
     remote_input: Entity<InputState>,
     id_name_input: Entity<InputState>,
     id_email_input: Entity<InputState>,
+    theme_name_input: Entity<InputState>,
+    theme_accent_input: Entity<InputState>,
+    theme_bg_input: Entity<InputState>,
     focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -164,7 +197,7 @@ impl HyperGitView {
         }
 
         let palette = theme::load_palette(&cfg);
-        let available_rf_themes = theme::list_rustyfiles_themes(palette.dark);
+        let available_themes = theme::list_all_themes(palette.dark);
         Self::apply_kit_theme(palette.dark, Some(window), cx);
 
         let commit_input = cx.new(|cx| InputState::new(window, cx).placeholder("Commit message (Ctrl+Enter)"));
@@ -175,6 +208,9 @@ impl HyperGitView {
         let remote_input = cx.new(|cx| InputState::new(window, cx).placeholder("https://github.com/user/repo.git"));
         let id_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("user.name"));
         let id_email_input = cx.new(|cx| InputState::new(window, cx).placeholder("user.email"));
+        let theme_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Theme name (e.g. Ocean Dusk)"));
+        let theme_accent_input = cx.new(|cx| InputState::new(window, cx).placeholder("#7C8CFF"));
+        let theme_bg_input = cx.new(|cx| InputState::new(window, cx).placeholder("#10141E"));
 
         let subs = vec![cx.subscribe(&commit_input, |_this, _, _ev: &InputEvent, cx| {
             cx.notify();
@@ -203,7 +239,8 @@ impl HyperGitView {
             applied_dark: palette.dark,
             theme_version: 0,
             palette,
-            available_rf_themes,
+            available_themes,
+            theme_creator_open: false,
             tab: start_tab,
             rig: IslandRig::new(open_now, start_tab as usize as f32),
             clip_is_pill: !open_now,
@@ -219,6 +256,9 @@ impl HyperGitView {
             recent_repos: Vec::new(),
             branches: Vec::new(),
             commits: Vec::new(),
+            expanded_commit: None,
+            expanded_commit_files: Vec::new(),
+            loading_commit_files: false,
             stashes: Vec::new(),
             auth: AuthStatus::default(),
             repo_popover: false,
@@ -230,6 +270,9 @@ impl HyperGitView {
             pending_clear_commit: false,
             pending_seed_identity: false,
             pending_theme_sync: false,
+            hold_preview_active: false,
+            hold_preview_gen: 0,
+            hold_popup: None,
             commit_input,
             branch_input,
             stash_input,
@@ -238,6 +281,9 @@ impl HyperGitView {
             remote_input,
             id_name_input,
             id_email_input,
+            theme_name_input,
+            theme_accent_input,
+            theme_bg_input,
             focus_handle: cx.focus_handle(),
             _subs: subs,
         };
@@ -327,12 +373,16 @@ impl HyperGitView {
             || self.pat_token_input.read(cx).focus_handle(cx).is_focused(window)
             || self.remote_input.read(cx).focus_handle(cx).is_focused(window)
             || self.id_name_input.read(cx).focus_handle(cx).is_focused(window)
-            || self.id_email_input.read(cx).focus_handle(cx).is_focused(window);
+            || self.id_email_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.theme_name_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.theme_accent_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.theme_bg_input.read(cx).focus_handle(cx).is_focused(window);
         any_input_focused
             || self.repo_popover
             || self.branch_popover
             || self.diff.is_some()
             || self.confirm.is_some()
+            || self.hold_preview_active
             || self.busy
     }
 
@@ -534,7 +584,7 @@ impl HyperGitView {
         } else if tb == Tab::Accounts {
             self.trigger_auth_refresh(cx);
         } else if tb == Tab::Settings {
-            self.available_rf_themes = theme::list_rustyfiles_themes(self.palette.dark);
+            self.available_themes = theme::list_all_themes(self.palette.dark);
         }
         cx.notify();
     }
@@ -543,7 +593,7 @@ impl HyperGitView {
         // Bump monotonic theme version so in-flight background polls can NEVER revert a user click!
         self.theme_version = self.theme_version.wrapping_add(1);
         let next = theme::load_palette(&self.cfg);
-        self.available_rf_themes = theme::list_rustyfiles_themes(next.dark);
+        self.available_themes = theme::list_all_themes(next.dark);
         let mode_changed = next.dark != self.applied_dark;
         self.palette = next;
         if mode_changed {
@@ -662,7 +712,7 @@ impl HyperGitView {
                 let theme_update = if last_theme.elapsed() >= Duration::from_secs(1) {
                     last_theme = Instant::now();
                     let pal = theme::load_palette(&cfg_snap);
-                    let list = theme::list_rustyfiles_themes(pal.dark);
+                    let list = theme::list_all_themes(pal.dark);
                     Some((pal, list))
                 } else {
                     None
@@ -679,7 +729,7 @@ impl HyperGitView {
                     if let Some((pal, themes)) = theme_update {
                         // Guard against stale async poll overwriting an explicit user theme click!
                         if v.theme_version == theme_ver {
-                            v.available_rf_themes = themes;
+                            v.available_themes = themes;
                             if pal != v.palette {
                                 v.palette = pal;
                                 v.pending_theme_sync = true;
@@ -886,6 +936,231 @@ impl HyperGitView {
         cx.notify();
     }
 
+    pub fn is_hold_preview_active(&self) -> bool {
+        self.hold_preview_active
+    }
+
+    pub fn end_hold_preview(&mut self, cx: &mut Context<Self>) {
+        if !self.hold_preview_active && self.hold_popup.is_none() {
+            return;
+        }
+        self.hold_preview_active = false;
+        self.hold_preview_gen = self.hold_preview_gen.wrapping_add(1);
+        if let Some(handle) = self.hold_popup.take() {
+            let _ = handle.update(cx, |v, _, cx| v.begin_close(cx));
+        }
+        cx.notify();
+    }
+
+    fn open_hold_popup_shell(&mut self, title: String, badge: String, subtitle: String, cx: &mut Context<Self>) -> u64 {
+        self.hold_preview_gen = self.hold_preview_gen.wrapping_add(1);
+        let my_gen = self.hold_preview_gen;
+        self.hold_preview_active = true;
+        if let Some(old) = self.hold_popup.take() {
+            let _ = old.update(cx, |_, w, _| w.remove_window());
+        }
+
+        let (cur_x, cur_y) = platform::cursor_pos();
+        let (wa_l, wa_t, wa_r, wa_b) = platform::work_area_for_point(cur_x, cur_y);
+        let scale = self.scale.max(0.5);
+        let lw = POPUP_W.min((wa_r - wa_l) as f32 / scale - 40.0).max(320.0);
+        let lh = POPUP_H.min((wa_b - wa_t) as f32 / scale - 40.0).max(240.0);
+        let phys_w = (lw * scale).round() as i32;
+        let phys_h = (lh * scale).round() as i32;
+        let cx_logical = ((wa_l + (wa_r - wa_l - phys_w) / 2) as f32) / scale;
+        let cy_logical = ((wa_t + (wa_b - wa_t - phys_h) / 2) as f32) / scale;
+
+        let pal = self.palette.clone();
+        let reduced = self.motion_preset() == MotionPreset::Reduced;
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(cx_logical), px(cy_logical)),
+                size(px(lw), px(lh)),
+            ))),
+            kind: WindowKind::PopUp,
+            window_background: WindowBackgroundAppearance::Transparent,
+            titlebar: None,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            focus: false,
+            show: true,
+            inactive_frame_interval: None,
+            low_power_frame_interval: None,
+            thermal_frame_interval: None,
+            app_id: Some("HyperGitPreview".into()),
+            ..Default::default()
+        };
+
+        let opening = cx.open_window(options, move |window, cx| {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let hwnd_raw = window
+                .window_handle()
+                .ok()
+                .and_then(|h| match h.as_raw() {
+                    RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let sc = window.scale_factor();
+            window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+            platform::init_popup_async(hwnd_raw, cur_x, cur_y, lw, lh, sc);
+            cx.new(|_| HoldDiffView::new(title, badge, subtitle, pal, reduced))
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(handle) = opening.await else {
+                return;
+            };
+            let _ = this.update(cx, |v, cx| {
+                if v.hold_preview_gen != my_gen || !v.hold_preview_active || !platform::is_left_mouse_down() {
+                    let _ = handle.update(cx, |_, w, _| w.remove_window());
+                    if v.hold_preview_gen == my_gen {
+                        v.hold_preview_active = false;
+                    }
+                    return;
+                }
+                v.hold_popup = Some(handle);
+            });
+        })
+        .detach();
+
+        my_gen
+    }
+
+    fn start_hold_commit_diff(&mut self, commit_hash: String, commit_short: String, path: String, cx: &mut Context<Self>) {
+        let root = self.repo_root.clone();
+        if root.is_empty() {
+            return;
+        }
+        let base = path.rsplit('/').next().unwrap_or(&path).to_string();
+        let my_gen = self.open_hold_popup_shell(
+            base,
+            commit_short.clone(),
+            format!("{path}  ·  Commit {commit_short}"),
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let txt = cx
+                .background_executor()
+                .spawn(async move { git::get_commit_file_diff(&root, &commit_hash, &path) })
+                .await;
+            let lines: Vec<String> = txt.lines().map(|l| l.to_string()).collect();
+            // Briefly yield if popup handle is still finishing creation on this tick
+            for _ in 0..8 {
+                let done = this
+                    .update(cx, |v, cx| {
+                        if v.hold_preview_gen != my_gen || !v.hold_preview_active {
+                            return true;
+                        }
+                        if let Some(ref handle) = v.hold_popup {
+                            let _ = handle.update(cx, |pv, _, cx| pv.set_diff(lines.clone(), cx));
+                            return true;
+                        }
+                        false
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(12)).await;
+            }
+        })
+        .detach();
+    }
+
+    fn start_hold_working_diff(&mut self, item: FileItem, cx: &mut Context<Self>) {
+        let root = self.repo_root.clone();
+        if root.is_empty() {
+            return;
+        }
+        let base = item.path.rsplit('/').next().unwrap_or(&item.path).to_string();
+        let badge = match item.section {
+            FileSection::Staged => "STAGED",
+            FileSection::Untracked => "NEW",
+            FileSection::Conflicted => "CONFLICT",
+            FileSection::Unstaged => "UNSTAGED",
+        };
+        let path = item.path.clone();
+        let staged = item.section == FileSection::Staged;
+        let untracked = item.section == FileSection::Untracked;
+        let my_gen = self.open_hold_popup_shell(base, badge.into(), path.clone(), cx);
+        cx.spawn(async move |this, cx| {
+            let txt = cx
+                .background_executor()
+                .spawn(async move { git::get_diff(&root, &path, staged, untracked) })
+                .await;
+            let lines: Vec<String> = txt.lines().map(|l| l.to_string()).collect();
+            for _ in 0..8 {
+                let done = this
+                    .update(cx, |v, cx| {
+                        if v.hold_preview_gen != my_gen || !v.hold_preview_active {
+                            return true;
+                        }
+                        if let Some(ref handle) = v.hold_popup {
+                            let _ = handle.update(cx, |pv, _, cx| pv.set_diff(lines.clone(), cx));
+                            return true;
+                        }
+                        false
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(12)).await;
+            }
+        })
+        .detach();
+    }
+
+    fn toggle_commit_expand(&mut self, hash: String, cx: &mut Context<Self>) {
+        if self.expanded_commit.as_deref() == Some(hash.as_str()) {
+            self.expanded_commit = None;
+            self.expanded_commit_files.clear();
+            self.loading_commit_files = false;
+            cx.notify();
+            return;
+        }
+        let root = self.repo_root.clone();
+        self.expanded_commit = Some(hash.clone());
+        self.expanded_commit_files.clear();
+        self.loading_commit_files = true;
+        self.rig.trigger_accordion(self.motion_preset());
+        cx.notify();
+
+        let target_hash = hash.clone();
+        cx.spawn(async move |this, cx| {
+            let files = cx
+                .background_executor()
+                .spawn(async move { git::get_commit_files(&root, &hash) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if v.expanded_commit.as_deref() == Some(target_hash.as_str()) {
+                    v.expanded_commit_files = files;
+                    v.loading_commit_files = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_commit_in_browser(&mut self, hash: &str, short: &str, cx: &mut Context<Self>) {
+        let origin = self.git_status.as_ref().map(|s| s.origin_url.as_str()).unwrap_or("");
+        match git::commit_web_url(origin, hash) {
+            Some(url) => {
+                if platform::open_url(&url) {
+                    self.notify_toast(ToastKind::Info, format!("Opened {short} in browser"), url, false, cx);
+                } else {
+                    self.toast("Could not launch default browser.", false, false, cx);
+                }
+            }
+            None => {
+                self.notify_toast(ToastKind::Error, "No remote web URL", "Add a GitHub/GitLab/Bitbucket origin remote first.", false, cx);
+            }
+        }
+    }
+
     fn execute_confirm(&mut self, action: ConfirmAction, cx: &mut Context<Self>) {
         let root = self.repo_root.clone();
         match action {
@@ -897,6 +1172,12 @@ impl HyperGitView {
             }
             ConfirmAction::UndoCommit => {
                 self.run_git_op(cx, move || git::undo_last_commit(&root), true, false);
+            }
+            ConfirmAction::RevertCommitFile { hash, path, status } => {
+                self.run_git_op(cx, move || git::revert_commit_file(&root, &hash, &path, status), true, false);
+            }
+            ConfirmAction::RevertCommit { hash } => {
+                self.run_git_op(cx, move || git::revert_commit(&root, &hash), true, false);
             }
             ConfirmAction::LogoutAccount(acct) => {
                 self.run_git_op(cx, move || auth::logout(&acct, &root), false, true);
@@ -1181,6 +1462,31 @@ impl HyperGitView {
                             .items_center()
                             .gap(px(2.0))
                             .flex_shrink_0()
+                            .child({
+                                let it_hold = it.clone();
+                                let hov = p.surface_hover;
+                                let hov_bdr = p.border;
+                                div()
+                                    .id(ElementId::Name(format!("eye-{idx}").into()))
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(6.5))
+                                    .border_1()
+                                    .border_color(Hsla::from(rgba(0)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hov).border_color(hov_bdr))
+                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.start_hold_working_diff(it_hold.clone(), cx);
+                                    }))
+                                    .on_click(|_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(vec_icon(IconName::Eye, 12.0, p.text_muted))
+                            })
                             .when(kind == FileSection::Staged, |el| {
                                 let fp = it.path.clone();
                                 let r = root.clone();
@@ -1264,7 +1570,7 @@ impl HyperGitView {
                         )
                         .child(div().text_size(px(13.8)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title))
                         .when(!dir.is_empty(), |el| {
-                            el.child(div().text_size(px(11.0)).text_color(p.text_muted).child(dir.clone()))
+                            el.child(div().text_size(px(11.0)).text_color(p.text_muted).child(display_path(&dir)))
                         })
                         .when(!self.loading_repo && !self.active_dir.is_empty(), |el| {
                             let d = self.active_dir.clone();
@@ -1304,7 +1610,7 @@ impl HyperGitView {
                                                 cx.notify();
                                             }))
                                             .child(div().text_size(px(12.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(r.name.clone()))
-                                            .child(div().text_size(px(10.2)).text_color(p.text_muted).truncate().child(r.path.clone()))
+                                            .child(div().text_size(px(10.2)).text_color(p.text_muted).truncate().child(display_path(&r.path)))
                                     })),
                             )
                         }),
@@ -1450,9 +1756,14 @@ impl HyperGitView {
             .into_any_element()
     }
 
-    fn render_history_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_history_tab(&self, acc_t: f32, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette.clone();
         let root = self.repo_root.clone();
+        let has_web_url = self
+            .git_status
+            .as_ref()
+            .and_then(|s| git::commit_web_url(&s.origin_url, "0000000"))
+            .is_some();
         div()
             .id("history-scroll")
             .flex_1()
@@ -1554,27 +1865,259 @@ impl HyperGitView {
                                     }))),
                             )
                             .when(self.commits.is_empty(), |el| el.child(div().text_size(px(11.0)).text_color(p.text_muted).child("No commits yet.")))
-                            .children(self.commits.iter().map(|c| {
+                            .children(self.commits.iter().enumerate().map(|(ci, c)| {
+                                let is_open = self.expanded_commit.as_deref() == Some(c.hash.as_str());
+                                let h_toggle = c.hash.clone();
+                                let h_web = c.hash.clone();
+                                let s_web = c.short.clone();
+                                let h_web2 = c.hash.clone();
+                                let s_web2 = c.short.clone();
+                                let h_web3 = c.hash.clone();
+                                let s_web3 = c.short.clone();
+                                let h_rev_all = c.hash.clone();
+                                let s_rev_all = c.short.clone();
+                                let files_snap = if is_open { self.expanded_commit_files.clone() } else { Vec::new() };
+                                let is_loading_files = is_open && self.loading_commit_files;
+                                let at = acc_t.clamp(0.0, 1.0);
+                                let bdr_col = if is_open { p.accent_border } else { p.border };
+
                                 div()
-                                    .p(px(8.0))
-                                    .rounded(px(10.0))
+                                    .rounded(px(11.0))
                                     .bg(p.input_bg)
                                     .border_1()
-                                    .border_color(p.border)
+                                    .border_color(bdr_col)
+                                    .overflow_hidden()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(3.0))
-                                    .child(div().text_size(px(11.8)).font_weight(FontWeight::MEDIUM).text_color(p.text).truncate().child(c.subject.clone()))
+                                    // Commit header row (click toggles accordion slider!)
                                     .child(
                                         div()
+                                            .id(ElementId::Name(format!("cm-{ci}").into()))
+                                            .p(px(8.5))
                                             .flex()
-                                            .items_center()
-                                            .gap(px(7.0))
-                                            .text_size(px(10.2))
-                                            .child(div().px(px(5.0)).rounded(px(5.0)).bg(p.accent_soft).text_color(p.accent).child(c.short.clone()))
-                                            .child(div().text_color(p.text_dim).child(c.author.clone()))
-                                            .child(div().text_color(p.text_muted).child(c.rel.clone())),
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(p.surface_hover))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_commit_expand(h_toggle.clone(), cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(6.0))
+                                                    .child(div().flex_1().min_w_0().text_size(px(11.7)).font_weight(FontWeight::MEDIUM).text_color(p.text).truncate().child(c.subject.clone()))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(2.0))
+                                                            .flex_shrink_0()
+                                                            .when(has_web_url, |el| {
+                                                                el.child(self.mini_icon_btn(format!("cm-web-{ci}"), IconName::ExternalLink, p.text_muted, cx.listener(move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.open_commit_in_browser(&h_web, &s_web, cx);
+                                                                })))
+                                                            })
+                                                            .child(vec_icon(if is_open { IconName::ChevronDown } else { IconName::ChevronRight }, 12.5, p.text_muted)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(7.0))
+                                                    .text_size(px(10.1))
+                                                    .child(
+                                                        div()
+                                                            .id(ElementId::Name(format!("cm-sha-{ci}").into()))
+                                                            .px(px(5.5))
+                                                            .py(px(0.5))
+                                                            .rounded(px(5.0))
+                                                            .bg(p.accent_soft)
+                                                            .text_color(p.accent)
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(p.accent_hover))
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.open_commit_in_browser(&h_web2, &s_web2, cx);
+                                                            }))
+                                                            .child(c.short.clone()),
+                                                    )
+                                                    .child(div().text_color(p.text_dim).truncate().child(c.author.clone()))
+                                                    .child(div().text_color(p.text_muted).flex_shrink_0().child(c.rel.clone())),
+                                            ),
                                     )
+                                    // Smooth accordion slider showing per-file changes, hold-to-preview Diff & per-file revert!
+                                    .when(is_open, |card| {
+                                        let slide_top = (1.0 - at) * -6.0;
+                                        card.child(
+                                            div()
+                                                .opacity(0.25 + 0.75 * at)
+                                                .pt(px(slide_top.max(0.0)))
+                                                .border_t_1()
+                                                .border_color(p.border)
+                                                .bg(p.surface)
+                                                .px(px(8.0))
+                                                .py(px(7.0))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(5.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(9.8))
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(p.text_muted)
+                                                                .child(if is_loading_files {
+                                                                    "LOADING FILES…".to_string()
+                                                                } else {
+                                                                    format!("{} FILE{}", files_snap.len(), if files_snap.len() == 1 { "" } else { "S" })
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(4.0))
+                                                                .when(has_web_url, |el| {
+                                                                    el.child(self.chip_btn(format!("cm-ow-{ci}"), Some(IconName::ExternalLink), "Open", false, false, cx.listener(move |this, _, _, cx| {
+                                                                        this.open_commit_in_browser(&h_web3, &s_web3, cx);
+                                                                    })))
+                                                                })
+                                                                .child(self.chip_btn(format!("cm-rv-{ci}"), Some(IconName::RotateCcw), "Revert", false, true, cx.listener(move |this, _, _, cx| {
+                                                                    this.confirm = Some((
+                                                                        format!("Revert entire commit {s_rev_all}?"),
+                                                                        ConfirmAction::RevertCommit { hash: h_rev_all.clone() },
+                                                                    ));
+                                                                    cx.notify();
+                                                                }))),
+                                                        ),
+                                                )
+                                                .when(!is_loading_files && files_snap.is_empty(), |el| {
+                                                    el.child(div().text_size(px(10.5)).text_color(p.text_muted).child("No file changes recorded."))
+                                                })
+                                                .when(!is_loading_files && !files_snap.is_empty(), |el| {
+                                                    el.child(
+                                                        div()
+                                                            .text_size(px(9.6))
+                                                            .text_color(p.text_muted)
+                                                            .child("Hold Diff to preview & scroll · Undo reverts just that file."),
+                                                    )
+                                                })
+                                                .children(files_snap.iter().enumerate().map(|(fi, cf)| {
+                                                    let (base, dir_part) = match cf.path.rfind('/') {
+                                                        Some(pos) => (cf.path[pos + 1..].to_string(), cf.path[..pos].to_string()),
+                                                        None => (cf.path.clone(), String::new()),
+                                                    };
+                                                    let (b_txt, b_fg, b_bg) = match cf.status {
+                                                        'A' => ("A", p.ok, p.ok_bg),
+                                                        'D' => ("D", p.danger, p.danger_bg),
+                                                        'R' => ("R", p.accent, p.accent_soft),
+                                                        _ => ("M", p.warn, p.warn_bg),
+                                                    };
+                                                    let h_diff = c.hash.clone();
+                                                    let s_diff = c.short.clone();
+                                                    let p_diff = cf.path.clone();
+                                                    let h_rev = c.hash.clone();
+                                                    let s_rev = c.short.clone();
+                                                    let p_rev = cf.path.clone();
+                                                    let st_rev = cf.status;
+                                                    let hov = p.surface_hover;
+                                                    let hov_bdr = p.accent_border;
+
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .px(px(6.0))
+                                                        .py(px(4.0))
+                                                        .rounded(px(7.5))
+                                                        .bg(p.input_bg)
+                                                        .border_1()
+                                                        .border_color(p.border)
+                                                        .child(
+                                                            div()
+                                                                .w(px(15.0))
+                                                                .h(px(15.0))
+                                                                .flex_shrink_0()
+                                                                .rounded(px(4.0))
+                                                                .bg(b_bg)
+                                                                .text_color(b_fg)
+                                                                .text_size(px(9.0))
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .child(b_txt),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .child(div().text_size(px(10.8)).text_color(p.text).truncate().child(base))
+                                                                .when(!dir_part.is_empty(), |col| {
+                                                                    col.child(div().text_size(px(9.3)).text_color(p.text_muted).truncate().child(dir_part))
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(3.0))
+                                                                .flex_shrink_0()
+                                                                .child(
+                                                                    div()
+                                                                        .id(ElementId::Name(format!("cf-diff-{ci}-{fi}").into()))
+                                                                        .px(px(6.5))
+                                                                        .py(px(3.0))
+                                                                        .rounded(px(6.5))
+                                                                        .bg(p.accent_soft)
+                                                                        .border_1()
+                                                                        .border_color(p.accent_border)
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(3.5))
+                                                                        .text_size(px(9.8))
+                                                                        .font_weight(FontWeight::MEDIUM)
+                                                                        .text_color(p.accent)
+                                                                        .cursor_pointer()
+                                                                        .hover(move |s| s.bg(hov).border_color(hov_bdr))
+                                                                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            this.start_hold_commit_diff(h_diff.clone(), s_diff.clone(), p_diff.clone(), cx);
+                                                                        }))
+                                                                        .on_click(|_, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                        })
+                                                                        .child(vec_icon(IconName::Eye, 10.5, p.accent))
+                                                                        .child("Diff"),
+                                                                )
+                                                                .child(self.mini_icon_btn(format!("cf-rev-{ci}-{fi}"), IconName::Undo2, p.danger, cx.listener(move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.confirm = Some((
+                                                                        format!("Revert {p_rev} from {s_rev}?"),
+                                                                        ConfirmAction::RevertCommitFile {
+                                                                            hash: h_rev.clone(),
+                                                                            path: p_rev.clone(),
+                                                                            status: st_rev,
+                                                                        },
+                                                                    ));
+                                                                    cx.notify();
+                                                                }))),
+                                                        )
+                                                })),
+                                        )
+                                    })
                             })),
                     ),
             )
@@ -1910,13 +2453,6 @@ impl HyperGitView {
     fn render_settings_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette.clone();
         let autostart = platform::is_autostart_enabled();
-        let sync_label = if !self.cfg.sync_rustyfiles_theme {
-            format!("Manual · {} · {}", p.active_theme_label, p.active_material_label)
-        } else if p.rf_found {
-            format!("Synced · {} · {}", p.active_theme_label, p.active_material_label)
-        } else {
-            "RustyFiles settings.toml not found".to_string()
-        };
 
         div()
             .id("settings-scroll")
@@ -1929,8 +2465,109 @@ impl HyperGitView {
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    // ---- RUSTYFILES THEME SYNCING CARD ----
-                    .child(
+                    // ---- APPEARANCE & THEMES CARD ----
+                    .child({
+                        let syncing_rf = self.cfg.sync_rustyfiles_theme && p.rf_found;
+                        let sync_label = if syncing_rf {
+                            format!("Synced · {} · {}", p.active_theme_label, p.active_surface_label)
+                        } else if !p.rf_found {
+                            format!("Standalone · {} · {}", p.active_theme_label, p.active_surface_label)
+                        } else {
+                            format!("Custom · {} · {}", p.active_theme_label, p.active_surface_label)
+                        };
+                        let cur_surface = theme::normalize_surface(&self.cfg.glass_style);
+                        let dark_active = self.cfg.theme_override != "light";
+                        let show_manual_pickers = !syncing_rf;
+
+                        let builtin_list: Vec<ThemeEntry> = self.available_themes.iter().filter(|t| t.source == ThemeSource::BuiltIn).cloned().collect();
+                        let custom_list: Vec<ThemeEntry> = self.available_themes.iter().filter(|t| t.source == ThemeSource::Custom).cloned().collect();
+                        let rf_list: Vec<ThemeEntry> = self.available_themes.iter().filter(|t| t.source == ThemeSource::RustyFiles).cloned().collect();
+
+                        let render_swatch_chip = |_this: &Self, id_str: String, th: ThemeEntry, deletable: bool, cx: &mut Context<Self>| -> AnyElement {
+                            let active = p.active_theme_id == th.id;
+                            let th_id = th.id.clone();
+                            let th_del = th.id.clone();
+                            let hov = p.surface_hover;
+                            let hov_bdr = p.border_strong;
+                            let act_bg = p.surface_active;
+                            div()
+                                .id(ElementId::Name(id_str.into()))
+                                .px(px(8.0))
+                                .py(px(4.5))
+                                .rounded(px(9.0))
+                                .bg(if active { p.accent_soft } else { p.input_bg })
+                                .border_1()
+                                .border_color(if active { p.accent } else { p.border })
+                                .flex()
+                                .items_center()
+                                .gap(px(5.5))
+                                .cursor_pointer()
+                                .hover(move |s| if active { s } else { s.bg(hov).border_color(hov_bdr) })
+                                .active(move |s| s.bg(act_bg))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.cfg.sync_rustyfiles_theme = false;
+                                    this.cfg.rustyfiles_theme_pick = th_id.clone();
+                                    config::save(&this.cfg);
+                                    this.reload_theme_now(Some(window), cx);
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(13.0))
+                                        .h(px(13.0))
+                                        .rounded(px(99.0))
+                                        .bg(rgb(th.bg_hex))
+                                        .border_1()
+                                        .border_color(p.border_strong)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(div().w(px(5.5)).h(px(5.5)).rounded(px(99.0)).bg(rgb(th.accent_hex))),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.6))
+                                        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                        .text_color(if active { p.accent } else { p.text })
+                                        .child(th.label.clone()),
+                                )
+                                .when(deletable, |el| {
+                                    el.child(
+                                        div()
+                                            .id(ElementId::Name(format!("del-th-{th_del}").into()))
+                                            .w(px(14.0))
+                                            .h(px(14.0))
+                                            .rounded(px(99.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .hover(|s| s.bg(p.danger_bg))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                match theme::delete_custom_theme(&th_del) {
+                                                    Ok(()) => {
+                                                        if this.cfg.rustyfiles_theme_pick == th_del {
+                                                            this.cfg.rustyfiles_theme_pick = "builtin:default".into();
+                                                            config::save(&this.cfg);
+                                                        }
+                                                        this.reload_theme_now(Some(window), cx);
+                                                        this.toast("Deleted custom theme", true, false, cx);
+                                                    }
+                                                    Err(e) => this.toast(e, false, false, cx),
+                                                }
+                                            }))
+                                            .child(vec_icon(IconName::X, 9.5, p.text_muted)),
+                                    )
+                                })
+                                .into_any_element()
+                        };
+
+                        let preview_acc = theme::parse_hex_rgba(&self.theme_accent_input.read(cx).value())
+                            .map(|(c, _)| c)
+                            .unwrap_or(0x7C8CFF);
+                        let preview_bg = theme::parse_hex_rgba(&self.theme_bg_input.read(cx).value())
+                            .map(|(c, _)| c)
+                            .unwrap_or(0x10141E);
+
                         div()
                             .p(px(11.0))
                             .rounded(px(14.0))
@@ -1951,11 +2588,11 @@ impl HyperGitView {
                                             .items_center()
                                             .gap(px(6.0))
                                             .child(vec_icon(IconName::Palette, 14.0, p.accent))
-                                            .child(div().text_size(px(12.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("RustyFiles Theme Sync")),
+                                            .child(div().text_size(px(12.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Appearance & Themes")),
                                     )
-                                    .child(self.chip_btn("sync-theme-now", Some(IconName::RefreshCw), "Sync", true, false, cx.listener(|this, _, window, cx| {
+                                    .child(self.chip_btn("sync-theme-now", Some(IconName::RefreshCw), "Refresh", true, false, cx.listener(|this, _, window, cx| {
                                         this.reload_theme_now(Some(window), cx);
-                                        this.toast("Synced theme with RustyFiles", true, false, cx);
+                                        this.toast("Refreshed themes", true, false, cx);
                                     }))),
                             )
                             // Live Swatch Status Pill
@@ -1976,34 +2613,44 @@ impl HyperGitView {
                                             .items_center()
                                             .gap(px(8.0))
                                             .child(div().w(px(12.0)).h(px(12.0)).rounded(px(99.0)).bg(p.accent).border_1().border_color(p.border_strong))
-                                            .child(div().text_size(px(11.2)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(sync_label)),
+                                            .child(div().text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(sync_label)),
                                     )
-                                    .when(!p.rf_font.is_empty(), |el| {
-                                        el.child(div().text_size(px(10.0)).text_color(p.text_muted).child(p.rf_font.clone()))
+                                    .when(p.rf_found && !p.rf_font.is_empty(), |el| {
+                                        el.child(div().text_size(px(9.8)).text_color(p.text_muted).child(p.rf_font.clone()))
                                     }),
                             )
                             .child(self.setting_toggle(
                                 "set-rf-theme",
-                                "Auto-sync RustyFiles palette",
-                                Some("Live-watches settings.toml & accent color"),
+                                "Sync with RustyFiles",
+                                Some(if p.rf_found {
+                                    "Mirror RustyFiles mode, theme pack & accent"
+                                } else {
+                                    "RustyFiles not detected — using standalone themes"
+                                }),
                                 self.cfg.sync_rustyfiles_theme,
                                 cx.listener(|this, _, window, cx| {
                                     this.cfg.sync_rustyfiles_theme = !this.cfg.sync_rustyfiles_theme;
+                                    if !this.cfg.sync_rustyfiles_theme {
+                                        this.cfg.theme_override = if this.palette.dark { "dark".into() } else { "light".into() };
+                                        this.cfg.rustyfiles_theme_pick = this.palette.active_theme_id.clone();
+                                    }
                                     config::save(&this.cfg);
                                     this.reload_theme_now(Some(window), cx);
                                 }),
                             ))
-                            .child(self.setting_toggle(
-                                "set-rf-font",
-                                "Match RustyFiles UI font",
-                                Some("Use RustyFiles' configured font family"),
-                                self.cfg.sync_rustyfiles_font,
-                                cx.listener(|this, _, window, cx| {
-                                    this.cfg.sync_rustyfiles_font = !this.cfg.sync_rustyfiles_font;
-                                    config::save(&this.cfg);
-                                    this.reload_theme_now(Some(window), cx);
-                                }),
-                            ))
+                            .when(p.rf_found, |el| {
+                                el.child(self.setting_toggle(
+                                    "set-rf-font",
+                                    "Match RustyFiles UI font",
+                                    Some("Use RustyFiles' configured font family"),
+                                    self.cfg.sync_rustyfiles_font,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.cfg.sync_rustyfiles_font = !this.cfg.sync_rustyfiles_font;
+                                        config::save(&this.cfg);
+                                        this.reload_theme_now(Some(window), cx);
+                                    }),
+                                ))
+                            })
                             .child(self.setting_toggle(
                                 "set-notch-black",
                                 "Pure black notch island",
@@ -2017,31 +2664,34 @@ impl HyperGitView {
                                     cx.notify();
                                 }),
                             ))
-                            // Mode Segmented Picker (instant synchronous switch — zero hover retry!)
+                            // HyperGit's own honest Surface Style picker (always available!)
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
                                     .gap(px(4.0))
-                                    .child(div().text_size(px(10.3)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("MODE"))
+                                    .pt(px(2.0))
+                                    .child(div().text_size(px(10.0)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("SURFACE STYLE"))
                                     .child(
                                         div()
                                             .flex()
-                                            .gap(px(4.0))
+                                            .gap(px(3.5))
                                             .p(px(3.0))
                                             .rounded(px(10.0))
                                             .bg(p.input_bg)
                                             .border_1()
                                             .border_color(p.border)
                                             .children([
-                                                ("auto", "Auto (RF)", IconName::Sparkles),
-                                                ("dark", "Dark", IconName::Moon),
-                                                ("light", "Light", IconName::Sun),
-                                            ].into_iter().map(|(val, lbl, ic)| {
-                                                let active = self.cfg.theme_override == val;
+                                                ("obsidian", "Obsidian"),
+                                                ("frosted", "Frosted"),
+                                                ("tinted", "Tint"),
+                                                ("solid", "Solid"),
+                                                ("oled", "OLED"),
+                                            ].into_iter().map(|(val, lbl)| {
+                                                let active = cur_surface == val;
                                                 let hov = p.surface_hover;
                                                 div()
-                                                    .id(ElementId::Name(format!("mode-{val}").into()))
+                                                    .id(ElementId::Name(format!("surf-{val}").into()))
                                                     .flex_1()
                                                     .py(px(5.0))
                                                     .rounded(px(7.5))
@@ -2051,191 +2701,262 @@ impl HyperGitView {
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .gap(px(4.0))
-                                                    .text_size(px(11.0))
+                                                    .text_size(px(10.1))
                                                     .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                                                     .text_color(if active { p.accent } else { p.text_dim })
                                                     .cursor_pointer()
                                                     .hover(move |s| if active { s } else { s.bg(hov) })
                                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                                        this.cfg.theme_override = val.into();
+                                                        this.cfg.glass_style = val.into();
                                                         config::save(&this.cfg);
                                                         this.reload_theme_now(Some(window), cx);
                                                     }))
-                                                    .child(vec_icon(ic, 11.5, if active { p.accent } else { p.text_dim }))
                                                     .child(lbl)
                                             })),
                                     ),
                             )
-                            // Background Material Picker (full parity with RustyFiles + HyperGlass + OLED Black!)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .child(div().text_size(px(10.3)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("BACKGROUND MATERIAL"))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(4.0))
-                                            .p(px(3.0))
-                                            .rounded(px(10.0))
-                                            .bg(p.input_bg)
-                                            .border_1()
-                                            .border_color(p.border)
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .gap(px(4.0))
-                                                    .children([
-                                                        ("auto", "Auto (RF)"),
-                                                        ("mica", "Mica"),
-                                                        ("micaalt", "Mica Alt"),
-                                                        ("acrylic", "Acrylic"),
-                                                    ].into_iter().map(|(val, lbl)| {
-                                                        let active = self.cfg.glass_style == val;
-                                                        let hov = p.surface_hover;
-                                                        div()
-                                                            .id(ElementId::Name(format!("glass-{val}").into()))
-                                                            .flex_1()
-                                                            .py(px(5.0))
-                                                            .rounded(px(7.5))
-                                                            .bg(if active { p.tab_pill_bg } else { Hsla::from(rgba(0)) })
-                                                            .border_1()
-                                                            .border_color(if active { p.accent_border } else { Hsla::from(rgba(0)) })
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .text_size(px(10.6))
-                                                            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                                            .text_color(if active { p.accent } else { p.text_dim })
-                                                            .cursor_pointer()
-                                                            .hover(move |s| if active { s } else { s.bg(hov) })
-                                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                                this.cfg.glass_style = val.into();
-                                                                config::save(&this.cfg);
-                                                                this.reload_theme_now(Some(window), cx);
-                                                            }))
-                                                            .child(lbl)
-                                                    })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .gap(px(4.0))
-                                                    .children([
-                                                        ("solid", "Solid"),
-                                                        ("hyperglass", "HyperGlass"),
-                                                        ("oled", "OLED Black"),
-                                                    ].into_iter().map(|(val, lbl)| {
-                                                        let active = self.cfg.glass_style == val;
-                                                        let hov = p.surface_hover;
-                                                        div()
-                                                            .id(ElementId::Name(format!("glass-{val}").into()))
-                                                            .flex_1()
-                                                            .py(px(5.0))
-                                                            .rounded(px(7.5))
-                                                            .bg(if active { p.tab_pill_bg } else { Hsla::from(rgba(0)) })
-                                                            .border_1()
-                                                            .border_color(if active { p.accent_border } else { Hsla::from(rgba(0)) })
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .gap(px(4.0))
-                                                            .text_size(px(10.6))
-                                                            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                                            .text_color(if active { p.accent } else { p.text_dim })
-                                                            .cursor_pointer()
-                                                            .hover(move |s| if active { s } else { s.bg(hov) })
-                                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                                this.cfg.glass_style = val.into();
-                                                                config::save(&this.cfg);
-                                                                this.reload_theme_now(Some(window), cx);
-                                                            }))
-                                                            .child(lbl)
-                                                    })),
-                                            ),
-                                    ),
-                            )
-                            // Installed Custom RustyFiles Theme Packs with Live Color Swatches
-                            .when(!self.available_rf_themes.is_empty(), |el| {
-                                let follow_sub = if p.rf_theme_folder.is_empty() {
-                                    "Follow RF".to_string()
-                                } else {
-                                    format!("Auto ({})", theme::pretty_theme_name(&p.rf_theme_folder))
-                                };
+                            // Mode picker (only when not mirroring RustyFiles mode)
+                            .when(show_manual_pickers, |el| {
                                 el.child(
                                     div()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(5.0))
-                                        .child(div().text_size(px(10.3)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("RUSTYFILES THEME PACKS"))
+                                        .gap(px(4.0))
+                                        .child(div().text_size(px(10.0)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("MODE"))
                                         .child(
                                             div()
                                                 .flex()
-                                                .flex_wrap()
-                                                .gap(px(5.0))
-                                                .child(self.chip_btn("rf-th-auto", Some(IconName::Sparkles), follow_sub, self.cfg.rustyfiles_theme_pick == "auto", false, cx.listener(|this, _, window, cx| {
-                                                    this.cfg.rustyfiles_theme_pick = "auto".into();
-                                                    config::save(&this.cfg);
-                                                    this.reload_theme_now(Some(window), cx);
-                                                })))
-                                                .child(self.chip_btn("rf-th-none", None, "Default", self.cfg.rustyfiles_theme_pick == "none", false, cx.listener(|this, _, window, cx| {
-                                                    this.cfg.rustyfiles_theme_pick = "none".into();
-                                                    config::save(&this.cfg);
-                                                    this.reload_theme_now(Some(window), cx);
-                                                })))
-                                                .children(self.available_rf_themes.iter().enumerate().map(|(i, th)| {
-                                                    let folder = th.folder.clone();
-                                                    let active = self.cfg.rustyfiles_theme_pick == th.folder;
+                                                .gap(px(4.0))
+                                                .p(px(3.0))
+                                                .rounded(px(10.0))
+                                                .bg(p.input_bg)
+                                                .border_1()
+                                                .border_color(p.border)
+                                                .children([
+                                                    ("dark", "Dark", IconName::Moon),
+                                                    ("light", "Light", IconName::Sun),
+                                                ].into_iter().map(|(val, lbl, ic)| {
+                                                    let active = (val == "dark") == dark_active;
                                                     let hov = p.surface_hover;
-                                                    let hov_bdr = p.border_strong;
-                                                    let act_bg = p.surface_active;
                                                     div()
-                                                        .id(ElementId::Name(format!("rf-th-{i}").into()))
-                                                        .px(px(8.5))
+                                                        .id(ElementId::Name(format!("mode-{val}").into()))
+                                                        .flex_1()
                                                         .py(px(5.0))
-                                                        .rounded(px(9.5))
-                                                        .bg(if active { p.accent_soft } else { p.input_bg })
+                                                        .rounded(px(7.5))
+                                                        .bg(if active { p.tab_pill_bg } else { Hsla::from(rgba(0)) })
                                                         .border_1()
-                                                        .border_color(if active { p.accent } else { p.border })
+                                                        .border_color(if active { p.accent_border } else { Hsla::from(rgba(0)) })
                                                         .flex()
                                                         .items_center()
-                                                        .gap(px(6.0))
+                                                        .justify_center()
+                                                        .gap(px(4.0))
+                                                        .text_size(px(11.0))
+                                                        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                                        .text_color(if active { p.accent } else { p.text_dim })
                                                         .cursor_pointer()
-                                                        .hover(move |s| if active { s } else { s.bg(hov).border_color(hov_bdr) })
-                                                        .active(move |s| s.bg(act_bg))
+                                                        .hover(move |s| if active { s } else { s.bg(hov) })
                                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                                            this.cfg.rustyfiles_theme_pick = folder.clone();
+                                                            this.cfg.theme_override = val.into();
                                                             config::save(&this.cfg);
                                                             this.reload_theme_now(Some(window), cx);
                                                         }))
-                                                        .child(
-                                                            div()
-                                                                .w(px(14.0))
-                                                                .h(px(14.0))
-                                                                .rounded(px(99.0))
-                                                                .bg(rgb(th.bg_hex))
-                                                                .border_1()
-                                                                .border_color(p.border_strong)
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_center()
-                                                                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(rgb(th.accent_hex))),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(11.0))
-                                                                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                                                .text_color(if active { p.accent } else { p.text })
-                                                                .child(th.label.clone()),
-                                                        )
+                                                        .child(vec_icon(ic, 11.5, if active { p.accent } else { p.text_dim }))
+                                                        .child(lbl)
                                                 })),
                                         ),
                                 )
-                            }),
-                    )
+                            })
+                            // Themes Picker + Standalone Custom Theme Studio
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .pt(px(4.0))
+                                    .border_t_1()
+                                    .border_color(p.border)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(div().text_size(px(10.0)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("THEMES"))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap(px(4.0))
+                                                    .child(self.chip_btn("toggle-theme-studio", Some(if self.theme_creator_open { IconName::X } else { IconName::Plus }), if self.theme_creator_open { "Close" } else { "New" }, true, false, cx.listener(|this, _, _, cx| {
+                                                        this.theme_creator_open = !this.theme_creator_open;
+                                                        cx.notify();
+                                                    })))
+                                                    .child(self.chip_btn("open-themes-dir", Some(IconName::FolderOpen), "Folder", false, false, cx.listener(|_, _, _, _| {
+                                                        let dir = theme::ensure_themes_dir();
+                                                        platform::open_folder(&dir.to_string_lossy());
+                                                    }))),
+                                            ),
+                                    )
+                                    // Inline Custom Theme Studio
+                                    .when(self.theme_creator_open, |el| {
+                                        let accent_presets = ["#00B7C3", "#7C8CFF", "#F59E0B", "#10B981", "#F43F5E", "#A855F7"];
+                                        let bg_presets = ["#0B0F15", "#0E1020", "#14110F", "#0B1512", "#161618", "#F3F6FB"];
+                                        el.child(
+                                            div()
+                                                .p(px(9.0))
+                                                .rounded(px(11.0))
+                                                .bg(p.input_bg)
+                                                .border_1()
+                                                .border_color(p.accent_border)
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(6.5))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(vec_icon(IconName::Paintbrush, 12.5, p.accent))
+                                                        .child(div().text_size(px(11.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Custom Theme Studio")),
+                                                )
+                                                .child(div().rounded(px(8.0)).border_1().border_color(p.border).bg(p.surface).child(Input::new(&self.theme_name_input).appearance(false)))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap(px(3.0))
+                                                                .child(div().text_size(px(9.5)).text_color(p.text_muted).child("ACCENT HEX"))
+                                                                .child(div().rounded(px(8.0)).border_1().border_color(p.border).bg(p.surface).child(Input::new(&self.theme_accent_input).appearance(false)))
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .gap(px(4.0))
+                                                                        .children(accent_presets.into_iter().map(|hx| {
+                                                                            let c = theme::parse_hex_rgba(hx).map(|(v, _)| v).unwrap_or(0x7C8CFF);
+                                                                            div()
+                                                                                .id(ElementId::Name(format!("ap-{hx}").into()))
+                                                                                .w(px(15.0))
+                                                                                .h(px(15.0))
+                                                                                .rounded(px(99.0))
+                                                                                .bg(rgb(c))
+                                                                                .border_1()
+                                                                                .border_color(p.border_strong)
+                                                                                .cursor_pointer()
+                                                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                                                    this.theme_accent_input.update(cx, |inp, cx| inp.set_value(hx, window, cx));
+                                                                                    cx.notify();
+                                                                                }))
+                                                                        })),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap(px(3.0))
+                                                                .child(div().text_size(px(9.5)).text_color(p.text_muted).child("BACKGROUND HEX"))
+                                                                .child(div().rounded(px(8.0)).border_1().border_color(p.border).bg(p.surface).child(Input::new(&self.theme_bg_input).appearance(false)))
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .gap(px(4.0))
+                                                                        .children(bg_presets.into_iter().map(|hx| {
+                                                                            let c = theme::parse_hex_rgba(hx).map(|(v, _)| v).unwrap_or(0x0B0F15);
+                                                                            div()
+                                                                                .id(ElementId::Name(format!("bp-{hx}").into()))
+                                                                                .w(px(15.0))
+                                                                                .h(px(15.0))
+                                                                                .rounded(px(99.0))
+                                                                                .bg(rgb(c))
+                                                                                .border_1()
+                                                                                .border_color(p.border_strong)
+                                                                                .cursor_pointer()
+                                                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                                                    this.theme_bg_input.update(cx, |inp, cx| inp.set_value(hx, window, cx));
+                                                                                    cx.notify();
+                                                                                }))
+                                                                        })),
+                                                                ),
+                                                        ),
+                                                )
+                                                // Live preview chip
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .px(px(9.0))
+                                                        .py(px(6.0))
+                                                        .rounded(px(9.0))
+                                                        .bg(rgb(preview_bg))
+                                                        .border_1()
+                                                        .border_color(rgb(preview_acc))
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(6.0))
+                                                                .child(div().w(px(9.0)).h(px(9.0)).rounded(px(99.0)).bg(rgb(preview_acc)))
+                                                                .child(div().text_size(px(10.6)).text_color(if ((preview_bg >> 16) & 0xFF) > 150 { rgb(0x0F172A) } else { rgb(0xF1F5FA) }).child("Live Theme Preview")),
+                                                        )
+                                                        .child(self.primary_btn("save-custom-theme", Some(IconName::Check), "Save & Apply", cx.listener(|this, _, window, cx| {
+                                                            let nm = this.theme_name_input.read(cx).value().to_string();
+                                                            let ac = this.theme_accent_input.read(cx).value().to_string();
+                                                            let bg = this.theme_bg_input.read(cx).value().to_string();
+                                                            let ac_use = if ac.trim().is_empty() { "#7C8CFF".to_string() } else { ac };
+                                                            let bg_use = if bg.trim().is_empty() { "#10141E".to_string() } else { bg };
+                                                            match theme::save_custom_theme(&nm, &ac_use, &bg_use) {
+                                                                Ok(id) => {
+                                                                    this.cfg.sync_rustyfiles_theme = false;
+                                                                    this.cfg.rustyfiles_theme_pick = id;
+                                                                    config::save(&this.cfg);
+                                                                    this.theme_creator_open = false;
+                                                                    this.theme_name_input.update(cx, |inp, cx| inp.set_value("", window, cx));
+                                                                    this.reload_theme_now(Some(window), cx);
+                                                                    this.notify_toast(ToastKind::Success, "Custom theme saved!", r"Saved to %APPDATA%\hypergit\themes", false, cx);
+                                                                }
+                                                                Err(e) => this.toast(e, false, false, cx),
+                                                            }
+                                                        }))),
+                                                ),
+                                        )
+                                    })
+                                    // Built-in themes (always available standalone)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(4.5))
+                                            .children(builtin_list.into_iter().enumerate().map(|(i, th)| render_swatch_chip(self, format!("bi-th-{i}"), th, false, cx))),
+                                    )
+                                    // User custom themes
+                                    .when(!custom_list.is_empty(), |el| {
+                                        el.child(div().text_size(px(9.4)).text_color(p.text_muted).child("CUSTOM"))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap(px(4.5))
+                                                    .children(custom_list.into_iter().enumerate().map(|(i, th)| render_swatch_chip(self, format!("cu-th-{i}"), th, true, cx))),
+                                            )
+                                    })
+                                    // RustyFiles theme packs
+                                    .when(!rf_list.is_empty(), |el| {
+                                        el.child(div().text_size(px(9.4)).text_color(p.text_muted).child("RUSTYFILES PACKS"))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap(px(4.5))
+                                                    .children(rf_list.into_iter().enumerate().map(|(i, th)| render_swatch_chip(self, format!("rf-th-{i}"), th, false, cx))),
+                                            )
+                                    }),
+                            )
+                    })
                     // ---- MOTION & FEEL ----
                     .child(
                         div()
@@ -2416,7 +3137,7 @@ impl HyperGitView {
                                     .items_center()
                                     .justify_between()
                                     .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("HyperGit Native GPUI"))
-                                    .child(div().text_size(px(10.5)).text_color(p.text_muted).child("v0.6.0 · DX11 · 240Hz")),
+                                    .child(div().text_size(px(10.5)).text_color(p.text_muted).child("v0.7.0 · DX11 · 240Hz")),
                             )
                             .child(div().text_size(px(10.8)).text_color(p.text_dim).child("Toggle anytime with Ctrl+Alt+G. Rendered natively on rf-gpui DirectX 11."))
                             .child(
@@ -2436,7 +3157,7 @@ impl HyperGitView {
             .into_any_element()
     }
 
-    fn render_panel(&self, c_t: f32, tab_x: f32, tab_fade: f32, diff_t: f32, pop_t: f32, toast_t: f32, celeb_t: f32, commit_focused: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_panel(&self, w_clamped: f32, c_t: f32, tab_x: f32, tab_fade: f32, acc_t: f32, diff_t: f32, pop_t: f32, toast_t: f32, celeb_t: f32, commit_focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette.clone();
         let is_locked = !self.cfg.locked_repo.is_empty();
         let repo_title = self
@@ -2464,33 +3185,35 @@ impl HyperGitView {
             .flex()
             .flex_col()
             .relative()
-            // Subtle top specular ambient glow (gives real machined glass depth)
+            // Subtle top specular ambient glow (inset strictly inside the 22px curved corner — zero bleed!)
             .child(
                 div()
                     .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
+                    .top(px(1.0))
+                    .left(px(1.0))
+                    .right(px(1.0))
                     .h(px(56.0))
+                    .rounded_t(px(21.0))
+                    .opacity(((w_clamped - 0.82) / 0.18).clamp(0.0, 1.0))
                     .bg(p.panel_header_tint),
             )
-            // Top 1px specular rim highlight (brighter double-rim in HyperGlass!)
+            // Top 1px specular rim highlight (kept well inside the 22px corner radius)
             .child(
                 div()
                     .absolute()
-                    .top_0()
-                    .left(px(if p.is_hyperglass { 16.0 } else { 24.0 }))
-                    .right(px(if p.is_hyperglass { 16.0 } else { 24.0 }))
-                    .h(px(if p.is_hyperglass { 1.5 } else { 1.0 }))
+                    .top(px(1.0))
+                    .left(px(26.0))
+                    .right(px(26.0))
+                    .h(px(1.0))
                     .bg(p.specular_rim),
             )
-            .when(p.is_hyperglass, |el| {
+            .when(p.is_frosted || p.is_tinted, |el| {
                 el.child(
                     div()
                         .absolute()
-                        .bottom_0()
-                        .left(px(20.0))
-                        .right(px(20.0))
+                        .bottom(px(1.0))
+                        .left(px(26.0))
+                        .right(px(26.0))
                         .h(px(1.0))
                         .bg(p.inner_rim),
                 )
@@ -2560,7 +3283,7 @@ impl HyperGitView {
                                                     .child(if is_locked { "PIN" } else { "RF" }),
                                             ),
                                     )
-                                    .child(div().text_size(px(10.2)).text_color(p.text_muted).truncate().child(repo_sub)),
+                                    .child(div().text_size(px(10.2)).text_color(p.text_muted).truncate().child(display_path(&repo_sub))),
                             )
                             .child(vec_icon(IconName::ChevronDown, 13.5, p.text_muted)),
                     )
@@ -2802,7 +3525,7 @@ impl HyperGitView {
                             .flex_col()
                             .child(match self.tab {
                                 Tab::Changes => self.render_changes_tab(commit_focused, cx),
-                                Tab::History => self.render_history_tab(cx),
+                                Tab::History => self.render_history_tab(acc_t, cx),
                                 Tab::Accounts => self.render_accounts_tab(cx),
                                 Tab::Settings => self.render_settings_tab(cx),
                             }),
@@ -2866,7 +3589,7 @@ impl HyperGitView {
                                     cx.notify();
                                 }))
                                 .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(if active { p.accent } else { p.text }).child(r.name.clone()))
-                                .child(div().text_size(px(10.0)).text_color(p.text_muted).truncate().child(r.path.clone()))
+                                .child(div().text_size(px(10.0)).text_color(p.text_muted).truncate().child(display_path(&r.path)))
                         })),
                 )
             })
@@ -3211,6 +3934,7 @@ impl Render for HyperGitView {
         let toast_t = self.rig.toast.sample(now);
         let celeb_t = self.rig.celebrate.sample(now);
         let flash_t = self.rig.pill_flash.sample(now).clamp(0.0, 1.0);
+        let acc_t = self.rig.commit_accordion.sample(now);
 
         if diff_t <= 0.01 && !self.rig.diff_drawer.is_moving() && self.rig.diff_drawer.target() == 0.0 {
             self.diff = None;
@@ -3283,6 +4007,15 @@ impl Render for HyperGitView {
             }))
             .on_action(cx.listener(|this, _: &QuickCommitPush, _, cx| {
                 this.do_commit(true, cx);
+            }))
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                if this.hold_preview_active {
+                    let dy = f32::from(ev.delta.pixel_delta(px(38.0)).y);
+                    if let Some(ref handle) = this.hold_popup {
+                        let _ = handle.update(cx, |pv, _, cx| pv.scroll_by(-dy, cx));
+                    }
+                    cx.stop_propagation();
+                }
             }))
             .size_full()
             .bg(Hsla::from(rgba(0)))
@@ -3659,7 +4392,7 @@ impl Render for HyperGitView {
                             .top(px((cur_h - target_h) * 0.5))
                             .w(px(target_w))
                             .h(px(target_h))
-                            .child(self.render_panel(content_alpha, tab_x, tab_fade, diff_t, pop_t, toast_t, celeb_t, commit_focused, cx)),
+                            .child(self.render_panel(w_clamped, content_alpha, tab_x, tab_fade, acc_t, diff_t, pop_t, toast_t, celeb_t, commit_focused, cx)),
                     )
                 }),
         )

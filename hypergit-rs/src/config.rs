@@ -44,9 +44,9 @@ pub struct Config {
     pub sync_rustyfiles_theme: bool,
     pub sync_rustyfiles_font: bool,
     pub pure_black_notch: bool,        // Pure #000000 MacBook-style notch with no edges & indicators only
-    pub rustyfiles_theme_pick: String, // "auto" | "none" | folder name in %APPDATA%\rustyfiles\themes
-    pub theme_override: String,        // "auto" | "dark" | "light"
-    pub glass_style: String,           // "auto" | "mica" | "micaalt" | "acrylic" | "solid" | "hyperglass" | "oled"
+    pub rustyfiles_theme_pick: String, // "builtin:*" | "custom:<folder>" | "rf:<folder>"
+    pub theme_override: String,        // "dark" | "light"
+    pub glass_style: String,           // "obsidian" | "frosted" | "tinted" | "solid" | "oled"
     pub motion_preset: String,         // "dynamic" | "snappy" | "reduced"
     pub hover_dwell_ms: u64,
     pub collapse_delay_ms: u64,
@@ -72,9 +72,9 @@ impl Default for Config {
             sync_rustyfiles_theme: true,
             sync_rustyfiles_font: false,
             pure_black_notch: false,
-            rustyfiles_theme_pick: "auto".into(),
-            theme_override: "auto".into(),
-            glass_style: "auto".into(),
+            rustyfiles_theme_pick: "builtin:default".into(),
+            theme_override: "dark".into(),
+            glass_style: "obsidian".into(),
             motion_preset: "dynamic".into(),
             hover_dwell_ms: 25,
             collapse_delay_ms: 340,
@@ -109,13 +109,23 @@ pub fn load() -> Config {
             if cfg.hover_dwell_ms >= 60 {
                 cfg.hover_dwell_ms = 25;
             }
-            // Migrate legacy v0.3–v0.5 surface names to RustyFiles material names
-            cfg.glass_style = match cfg.glass_style.as_str() {
-                "obsidian" => "micaalt".into(),
-                "frosted" => "acrylic".into(),
-                "tinted" => "hyperglass".into(),
-                _ => cfg.glass_style,
+            // Migrate legacy v0.3–v0.6 surface & theme names to HyperGit's standalone schema
+            cfg.glass_style = match cfg.glass_style.trim().to_ascii_lowercase().as_str() {
+                "auto" | "mica" | "micaalt" => "obsidian".into(),
+                "acrylic" => "frosted".into(),
+                "hyperglass" | "glass" | "tint" => "tinted".into(),
+                "oledblack" => "oled".into(),
+                "obsidian" | "frosted" | "tinted" | "solid" | "oled" => cfg.glass_style.trim().to_ascii_lowercase(),
+                _ => "obsidian".into(),
             };
+            if cfg.theme_override == "auto" {
+                cfg.theme_override = "dark".into();
+            }
+            if matches!(cfg.rustyfiles_theme_pick.as_str(), "auto" | "none" | "") {
+                cfg.rustyfiles_theme_pick = "builtin:default".into();
+            } else if !cfg.rustyfiles_theme_pick.contains(':') {
+                cfg.rustyfiles_theme_pick = format!("rf:{}", cfg.rustyfiles_theme_pick);
+            }
             return cfg;
         }
     }

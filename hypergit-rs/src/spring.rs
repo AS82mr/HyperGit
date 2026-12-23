@@ -191,6 +191,8 @@ pub struct IslandRig {
     pub pill_flash: Motion,
     /// Floating orb hover/drag scale feel (0.0 -> 1.0).
     pub orb_hover: Motion,
+    /// History commit accordion expand animation (0.0 -> 1.0).
+    pub commit_accordion: Motion,
 }
 
 impl IslandRig {
@@ -211,6 +213,7 @@ impl IslandRig {
             celebrate: Motion::at(SpringSpec::new(9.5, 0.78), 1.0),
             pill_flash: Motion::at(SpringSpec::critical(5.5), 0.0),
             orb_hover: Motion::at(SpringSpec::new(34.0, 0.74), 0.0),
+            commit_accordion: Motion::at(SpringSpec::new(32.0, 0.86), 1.0),
         }
     }
 
@@ -303,6 +306,17 @@ impl IslandRig {
         self.pill_flash.snap_and_animate(1.0, 0.0, SpringSpec::critical(4.6), now, animate);
     }
 
+    pub fn trigger_accordion(&mut self, preset: MotionPreset) {
+        let now = self.now();
+        self.commit_accordion.snap_and_animate(
+            0.0,
+            1.0,
+            SpringSpec::new(32.0, 0.86),
+            now,
+            preset != MotionPreset::Reduced,
+        );
+    }
+
     pub fn any_moving(&self) -> bool {
         self.pill_pull.is_moving()
             || self.width.is_moving()
@@ -316,6 +330,7 @@ impl IslandRig {
             || self.celebrate.is_moving()
             || self.pill_flash.is_moving()
             || self.orb_hover.is_moving()
+            || self.commit_accordion.is_moving()
     }
 
     pub fn island_moving(&self) -> bool {
