@@ -34,6 +34,9 @@ pub struct Palette {
     pub panel_header_tint: Hsla,
     pub specular_rim: Hsla,
     pub inner_rim: Hsla,
+    pub liquid_lens_bg: Hsla,
+    pub liquid_lens_rim: Hsla,
+    pub liquid_caustic: Hsla,
     pub pill_bg: Hsla,
     pub input_bg: Hsla,
     pub surface: Hsla,
@@ -63,7 +66,7 @@ pub struct Palette {
     pub active_surface_label: String,
     pub rf_font: String,
     pub rf_found: bool,
-    pub is_frosted: bool,
+    pub is_liquid: bool,
     pub is_tinted: bool,
     pub is_oled: bool,
     pub font_family: Option<String>,
@@ -107,7 +110,7 @@ pub fn pretty_theme_name(folder: &str) -> String {
 /// HyperGit's own honest, distinct surface finishes (does not pretend to replicate RustyFiles' private GPU backdrop shader).
 pub fn normalize_surface(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().replace(['-', '_', ' '], "").as_str() {
-        "frosted" | "acrylic" => "frosted",
+        "liquid" | "frosted" | "acrylic" => "liquid",
         "tinted" | "tint" | "glass" | "hyperglass" => "tinted",
         "solid" => "solid",
         "oled" | "oledblack" => "oled",
@@ -118,7 +121,7 @@ pub fn normalize_surface(raw: &str) -> &'static str {
 pub fn pretty_surface_name(s: &str) -> &'static str {
     match normalize_surface(s) {
         "obsidian" => "Obsidian",
-        "frosted" => "Frosted",
+        "liquid" => "Liquid",
         "tinted" => "Tint",
         "solid" => "Solid",
         "oled" => "OLED",
@@ -479,12 +482,14 @@ pub fn load_palette(cfg: &Config) -> Palette {
         dark = cfg.theme_override != "light";
     }
 
-    // Surface finish is ALWAYS HyperGit's own honest style picker (Obsidian / Frosted / Tint / Solid / OLED).
+    // Surface finish is ALWAYS HyperGit's own honest style picker (Obsidian / Liquid / Tint / Solid / OLED).
     let active_surface = normalize_surface(&cfg.glass_style).to_string();
-    let is_frosted = active_surface == "frosted";
+    let is_liquid = active_surface == "liquid";
     let is_tinted = active_surface == "tinted";
     let is_oled = active_surface == "oled";
     let active_surface_label = pretty_surface_name(&active_surface).to_string();
+    let op = cfg.glass_opacity.clamp(0.52, 0.96);
+    let sh = cfg.glass_sheen.clamp(0.0, 1.0);
 
     if is_oled {
         dark = true;
@@ -546,13 +551,16 @@ pub fn load_palette(cfg: &Config) -> Palette {
         } else {
             custom.window_bg.unwrap_or(0x0B0F15)
         };
-        if is_tinted {
+        if is_liquid {
+            base_hex = blend_rgb(base_hex, acc_u, 0.10 * sh);
+            base_hex = blend_rgb(base_hex, 0x162636, 0.14 * sh);
+        } else if is_tinted {
             base_hex = blend_rgb(base_hex, acc_u, 0.14);
         }
 
         let bg_alpha: u8 = match active_surface.as_str() {
             "solid" | "oled" => 0xFF,
-            "frosted" => 0xD8,
+            "liquid" => (op * 255.0).round().clamp(132.0, 246.0) as u8,
             "tinted" => 0xEA,
             _ => 0xF6, // obsidian
         };
@@ -569,19 +577,21 @@ pub fn load_palette(cfg: &Config) -> Palette {
         };
         let card_alpha: u8 = match active_surface.as_str() {
             "solid" | "oled" => 0xF2,
-            "frosted" => 0xB8,
+            "liquid" => ((op * 0.78) * 255.0).round().clamp(96.0, 210.0) as u8,
             "tinted" => 0xC6,
             _ => 0xCA,
         };
         let input_bg = if is_oled {
             rgba(0xFFFFFF08).into()
-        } else if is_frosted {
-            rgba(0x00000050).into()
+        } else if is_liquid {
+            with_alpha(blend_rgb(0x050C14, 0xFFFFFF, 0.08 * sh), (0x46 as f32 + 0x26 as f32 * op) as u8)
         } else {
             custom.content_bg.map(|c| with_alpha(c, 0xD4)).unwrap_or_else(|| rgba(0x00000046).into())
         };
         let surface = if is_oled {
             rgba(0xFFFFFF09).into()
+        } else if is_liquid {
+            with_alpha(blend_rgb(card_hex, 0xE6F6FF, 0.10 * sh), card_alpha)
         } else if is_tinted {
             with_alpha(blend_rgb(card_hex, acc_u, 0.08), card_alpha)
         } else {
@@ -598,8 +608,8 @@ pub fn load_palette(cfg: &Config) -> Palette {
             .unwrap_or_else(|| rgba(0xFFFFFF26).into());
         let border = if is_oled {
             rgba(0xFFFFFF16).into()
-        } else if is_frosted {
-            rgba(0xFFFFFF2C).into()
+        } else if is_liquid {
+            with_alpha(blend_rgb(0xFFFFFF, acc_u, 0.18), (0x2A as f32 + 0x20 as f32 * sh) as u8)
         } else if is_tinted {
             with_alpha(blend_rgb(0xFFFFFF, acc_u, 0.35), 0x30)
         } else {
@@ -610,8 +620,8 @@ pub fn load_palette(cfg: &Config) -> Palette {
         };
         let border_strong = if is_oled {
             rgba(0xFFFFFF26).into()
-        } else if is_frosted {
-            rgba(0xFFFFFF4A).into()
+        } else if is_liquid {
+            with_alpha(blend_rgb(0xFFFFFF, acc_u, 0.25), (0x4C as f32 + 0x38 as f32 * sh) as u8)
         } else if is_tinted {
             with_alpha(blend_rgb(0xFFFFFF, acc_u, 0.45), 0x5C)
         } else {
@@ -623,20 +633,35 @@ pub fn load_palette(cfg: &Config) -> Palette {
         let panel_header_tint = match active_surface.as_str() {
             "oled" | "solid" => Hsla::from(rgba(0)),
             "tinted" => with_alpha(acc_u, 0x26),
-            "frosted" => rgba(0xFFFFFF10).into(),
+            "liquid" => with_alpha(blend_rgb(0xE8F6FF, acc_u, 0.35), (0x12 as f32 + 0x1A as f32 * sh) as u8),
             _ => with_alpha(acc_u, 0x12),
         };
         let specular_rim = match active_surface.as_str() {
             "oled" => rgba(0xFFFFFF14).into(),
             "solid" => Hsla::from(rgba(0)),
-            "frosted" => rgba(0xFFFFFF54).into(),
+            "liquid" => with_alpha(0xFFFFFF, (0x48 as f32 + 0x4A as f32 * sh) as u8),
             "tinted" => with_alpha(blend_rgb(0xFFFFFF, acc_u, 0.35), 0x52),
             _ => rgba(0xFFFFFF26).into(),
         };
         let inner_rim = match active_surface.as_str() {
-            "frosted" => rgba(0xFFFFFF20).into(),
+            "liquid" => with_alpha(blend_rgb(0xC8F0FF, acc_u, 0.4), (0x1E as f32 + 0x24 as f32 * sh) as u8),
             "tinted" => with_alpha(acc_u, 0x2A),
             _ => Hsla::from(rgba(0)),
+        };
+        let liquid_lens_bg = if is_liquid {
+            with_alpha(blend_rgb(0xFFFFFF, acc_u, 0.50), (0x28 as f32 + 0x22 as f32 * sh) as u8)
+        } else {
+            with_alpha(acc_u, if is_tinted { 0x3A } else { 0x2C })
+        };
+        let liquid_lens_rim = if is_liquid {
+            with_alpha(0xFFFFFF, (0x58 as f32 + 0x44 as f32 * sh) as u8)
+        } else {
+            accent_border
+        };
+        let liquid_caustic = if is_liquid {
+            with_alpha(0xE6F8FF, (0x0C as f32 + 0x12 as f32 * sh) as u8)
+        } else {
+            Hsla::from(rgba(0))
         };
 
         Palette {
@@ -651,14 +676,17 @@ pub fn load_palette(cfg: &Config) -> Palette {
             panel_header_tint,
             specular_rim,
             inner_rim,
+            liquid_lens_bg,
+            liquid_lens_rim,
+            liquid_caustic,
             pill_bg: if is_oled { rgb(0x000000).into() } else { with_alpha(base_hex, bg_alpha.max(0xDE)) },
             input_bg,
             surface,
             surface_hover,
             surface_active,
-            card_bg: with_alpha(card_hex, if is_frosted { 0xC2 } else { 0xF2 }),
-            popover_bg: with_alpha(pop_hex, if is_frosted { 0xEC } else { 0xFA }),
-            tab_pill_bg: with_alpha(acc_u, if is_tinted { 0x3A } else { 0x2C }),
+            card_bg: with_alpha(card_hex, if is_liquid { ((op * 0.84) * 255.0).round().clamp(112.0, 224.0) as u8 } else { 0xF2 }),
+            popover_bg: with_alpha(pop_hex, if is_liquid { ((op.max(0.82)) * 255.0).round().clamp(196.0, 246.0) as u8 } else { 0xFA }),
+            tab_pill_bg: liquid_lens_bg,
             border,
             border_strong,
             text: rgb(custom.text.unwrap_or(0xF1F5FA)).into(),
@@ -686,30 +714,33 @@ pub fn load_palette(cfg: &Config) -> Palette {
             active_surface_label,
             rf_font,
             rf_found,
-            is_frosted,
+            is_liquid,
             is_tinted,
             is_oled,
             font_family,
         }
     } else {
         let mut base_hex = custom.window_bg.unwrap_or(0xEDF1F7);
-        if is_tinted {
+        if is_liquid {
+            base_hex = blend_rgb(base_hex, 0xE6F4FF, 0.25 * sh);
+            base_hex = blend_rgb(base_hex, acc_u, 0.05 * sh);
+        } else if is_tinted {
             base_hex = blend_rgb(base_hex, acc_u, 0.08);
         }
         let bg_alpha: u8 = match active_surface.as_str() {
             "solid" => 0xFF,
-            "frosted" => 0xE4,
+            "liquid" => (op.max(0.66) * 255.0).round().clamp(168.0, 246.0) as u8,
             "tinted" => 0xEE,
             _ => 0xF7, // obsidian (crisp light slate)
         };
         let card_hex = custom.card_bg.unwrap_or(0xFFFFFF);
         let input_bg = custom
             .content_bg
-            .map(|c| with_alpha(c, if is_frosted { 0xC8 } else { 0xE6 }))
+            .map(|c| with_alpha(c, if is_liquid { 0xC2 } else { 0xE6 }))
             .unwrap_or_else(|| rgba(0x0F172A0B).into());
         let surface = custom
             .card_bg
-            .map(|c| with_alpha(c, if is_frosted { 0xB4 } else { 0xD8 }))
+            .map(|c| with_alpha(c, if is_liquid { ((op * 0.80) * 255.0).round().clamp(140.0, 224.0) as u8 } else { 0xD8 }))
             .unwrap_or_else(|| rgba(0x0F172A0A).into());
         let surface_hover = custom
             .hover
@@ -719,7 +750,9 @@ pub fn load_palette(cfg: &Config) -> Palette {
             .pressed
             .map(|(c, a)| with_alpha(c, a.max(0x20)))
             .unwrap_or_else(|| rgba(0x0F172A22).into());
-        let border = if is_tinted {
+        let border = if is_liquid {
+            with_alpha(0xFFFFFF, (0x82 as f32 + 0x48 as f32 * sh) as u8)
+        } else if is_tinted {
             with_alpha(blend_rgb(0x0F172A, acc_u, 0.35), 0x26)
         } else {
             custom
@@ -727,13 +760,30 @@ pub fn load_palette(cfg: &Config) -> Palette {
                 .map(|(c, a)| with_alpha(c, a.clamp(0x16, 0x36)))
                 .unwrap_or_else(|| rgba(0x0F172A1A).into())
         };
-        let border_strong = if is_tinted {
+        let border_strong = if is_liquid {
+            with_alpha(blend_rgb(0xFFFFFF, acc_u, 0.22), 0xDC)
+        } else if is_tinted {
             with_alpha(blend_rgb(0x0F172A, acc_u, 0.45), 0x42)
         } else {
             custom
                 .border
                 .map(|(c, a)| with_alpha(c, a.saturating_add(0x22).clamp(0x30, 0x5C)))
                 .unwrap_or_else(|| rgba(0x0F172A30).into())
+        };
+        let liquid_lens_bg = if is_liquid {
+            with_alpha(0xFFFFFF, (0x92 as f32 + 0x36 as f32 * sh) as u8)
+        } else {
+            with_alpha(acc_u, 0x24)
+        };
+        let liquid_lens_rim = if is_liquid {
+            with_alpha(0xFFFFFF, 0xF2)
+        } else {
+            accent_border
+        };
+        let liquid_caustic = if is_liquid {
+            with_alpha(0xFFFFFF, (0x38 as f32 + 0x30 as f32 * sh) as u8)
+        } else {
+            Hsla::from(rgba(0))
         };
 
         Palette {
@@ -748,27 +798,30 @@ pub fn load_palette(cfg: &Config) -> Palette {
             panel_header_tint: match active_surface.as_str() {
                 "solid" => Hsla::from(rgba(0)),
                 "tinted" => with_alpha(acc_u, 0x1A),
-                "frosted" => rgba(0xFFFFFF40).into(),
+                "liquid" => with_alpha(0xFFFFFF, (0x3C as f32 + 0x2E as f32 * sh) as u8),
                 _ => with_alpha(acc_u, 0x0E),
             },
             specular_rim: match active_surface.as_str() {
                 "solid" => Hsla::from(rgba(0)),
-                "frosted" => rgba(0xFFFFFFFA).into(),
+                "liquid" => rgba(0xFFFFFFFF).into(),
                 _ => rgba(0xFFFFFFD8).into(),
             },
             inner_rim: match active_surface.as_str() {
-                "frosted" => rgba(0xFFFFFF88).into(),
+                "liquid" => with_alpha(0xFFFFFF, (0x78 as f32 + 0x38 as f32 * sh) as u8),
                 "tinted" => with_alpha(acc_u, 0x24),
                 _ => Hsla::from(rgba(0)),
             },
+            liquid_lens_bg,
+            liquid_lens_rim,
+            liquid_caustic,
             pill_bg: with_alpha(base_hex, bg_alpha.max(0xE8)),
             input_bg,
             surface,
             surface_hover,
             surface_active,
-            card_bg: with_alpha(card_hex, if is_frosted { 0xD8 } else { 0xF5 }),
-            popover_bg: with_alpha(card_hex, 0xFC),
-            tab_pill_bg: with_alpha(acc_u, 0x24),
+            card_bg: with_alpha(card_hex, if is_liquid { 0xD2 } else { 0xF5 }),
+            popover_bg: with_alpha(card_hex, if is_liquid { 0xEC } else { 0xFC }),
+            tab_pill_bg: liquid_lens_bg,
             border,
             border_strong,
             text: rgb(custom.text.unwrap_or(0x0F172A)).into(),
@@ -796,7 +849,7 @@ pub fn load_palette(cfg: &Config) -> Palette {
             active_surface_label,
             rf_font,
             rf_found,
-            is_frosted,
+            is_liquid,
             is_tinted,
             is_oled,
             font_family,

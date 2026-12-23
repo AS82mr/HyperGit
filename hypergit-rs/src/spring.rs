@@ -4,6 +4,7 @@
 //! guarantees silky, frame-rate-independent curves at 60–240 Hz with velocity-preserving
 //! mid-flight reversals (hover in -> leave -> hover in).
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 const REST_DISTANCE: f64 = 4e-4;
@@ -193,6 +194,16 @@ pub struct IslandRig {
     pub orb_hover: Motion,
     /// History commit accordion expand animation (0.0 -> 1.0).
     pub commit_accordion: Motion,
+    /// Universal sliding segmented pill springs (Surface, Mode, Motion, Dock).
+    pub surface_idx: Motion,
+    pub mode_idx: Motion,
+    pub motion_idx: Motion,
+    pub dock_idx: Motion,
+    /// Liquid Glass magnifier slider thumb springs.
+    pub glass_opacity: Motion,
+    pub glass_sheen: Motion,
+    /// Per-toggle switch glide springs keyed by toggle id.
+    pub toggle_springs: HashMap<String, Motion>,
 }
 
 impl IslandRig {
@@ -214,6 +225,13 @@ impl IslandRig {
             pill_flash: Motion::at(SpringSpec::critical(5.5), 0.0),
             orb_hover: Motion::at(SpringSpec::new(34.0, 0.74), 0.0),
             commit_accordion: Motion::at(SpringSpec::new(32.0, 0.86), 1.0),
+            surface_idx: Motion::at(SpringSpec::new(34.0, 0.78), 0.0),
+            mode_idx: Motion::at(SpringSpec::new(34.0, 0.78), 0.0),
+            motion_idx: Motion::at(SpringSpec::new(34.0, 0.78), 0.0),
+            dock_idx: Motion::at(SpringSpec::new(34.0, 0.78), 0.0),
+            glass_opacity: Motion::at(SpringSpec::new(40.0, 0.86), 0.78),
+            glass_sheen: Motion::at(SpringSpec::new(40.0, 0.86), 0.68),
+            toggle_springs: HashMap::new(),
         }
     }
 
@@ -317,6 +335,58 @@ impl IslandRig {
         );
     }
 
+    pub fn set_surface_idx(&mut self, idx: usize, preset: MotionPreset) {
+        let now = self.now();
+        self.surface_idx.set_target(idx as f32, now, preset != MotionPreset::Reduced);
+    }
+
+    pub fn set_mode_idx(&mut self, idx: usize, preset: MotionPreset) {
+        let now = self.now();
+        self.mode_idx.set_target(idx as f32, now, preset != MotionPreset::Reduced);
+    }
+
+    pub fn set_motion_idx(&mut self, idx: usize, preset: MotionPreset) {
+        let now = self.now();
+        self.motion_idx.set_target(idx as f32, now, preset != MotionPreset::Reduced);
+    }
+
+    pub fn set_dock_idx(&mut self, idx: usize, preset: MotionPreset) {
+        let now = self.now();
+        self.dock_idx.set_target(idx as f32, now, preset != MotionPreset::Reduced);
+    }
+
+    pub fn set_glass_opacity(&mut self, v: f32, preset: MotionPreset) {
+        let now = self.now();
+        self.glass_opacity.set_target(v.clamp(0.52, 0.96), now, preset != MotionPreset::Reduced);
+    }
+
+    pub fn set_glass_sheen(&mut self, v: f32, preset: MotionPreset) {
+        let now = self.now();
+        self.glass_sheen.set_target(v.clamp(0.0, 1.0), now, preset != MotionPreset::Reduced);
+    }
+
+    pub fn snap_settings(&mut self, surface: usize, mode: usize, motion: usize, dock: usize, opacity: f32, sheen: f32) {
+        let now = self.now();
+        self.surface_idx.set_target(surface as f32, now, false);
+        self.mode_idx.set_target(mode as f32, now, false);
+        self.motion_idx.set_target(motion as f32, now, false);
+        self.dock_idx.set_target(dock as f32, now, false);
+        self.glass_opacity.set_target(opacity.clamp(0.52, 0.96), now, false);
+        self.glass_sheen.set_target(sheen.clamp(0.0, 1.0), now, false);
+    }
+
+    pub fn sample_toggle(&mut self, key: &str, checked: bool, preset: MotionPreset, now: f64) -> f32 {
+        let target = if checked { 1.0 } else { 0.0 };
+        let entry = self
+            .toggle_springs
+            .entry(key.to_string())
+            .or_insert_with(|| Motion::at(SpringSpec::new(38.0, 0.76), target));
+        if (entry.target() - target).abs() > 0.01 {
+            entry.set_target(target, now, preset != MotionPreset::Reduced);
+        }
+        entry.sample(now)
+    }
+
     pub fn any_moving(&self) -> bool {
         self.pill_pull.is_moving()
             || self.width.is_moving()
@@ -331,6 +401,13 @@ impl IslandRig {
             || self.pill_flash.is_moving()
             || self.orb_hover.is_moving()
             || self.commit_accordion.is_moving()
+            || self.surface_idx.is_moving()
+            || self.mode_idx.is_moving()
+            || self.motion_idx.is_moving()
+            || self.dock_idx.is_moving()
+            || self.glass_opacity.is_moving()
+            || self.glass_sheen.is_moving()
+            || self.toggle_springs.values().any(|m| m.is_moving())
     }
 
     pub fn island_moving(&self) -> bool {

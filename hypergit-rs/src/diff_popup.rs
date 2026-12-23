@@ -422,6 +422,7 @@ impl Render for HoldDiffView {
                         .flex_shrink_0()
                         .h(px(FOOTER_H))
                         .px(px(16.0))
+                        .rounded_b(px(21.0))
                         .border_t_1()
                         .border_color(p.border)
                         .flex()

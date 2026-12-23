@@ -35,6 +35,39 @@ enum Tab {
     Settings = 3,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveSlider {
+    Opacity,
+    Sheen,
+}
+
+fn surface_to_idx(raw: &str) -> usize {
+    match theme::normalize_surface(raw) {
+        "liquid" => 1,
+        "tinted" => 2,
+        "solid" => 3,
+        "oled" => 4,
+        _ => 0,
+    }
+}
+
+fn motion_to_idx(raw: &str) -> usize {
+    match raw {
+        "snappy" => 1,
+        "reduced" => 2,
+        _ => 0,
+    }
+}
+
+fn dock_to_idx(mode: DockMode) -> usize {
+    match mode {
+        DockMode::Left => 1,
+        DockMode::Top => 2,
+        DockMode::Float => 3,
+        DockMode::Right => 0,
+    }
+}
+
 #[derive(Clone, Debug)]
 enum ChangeRow {
     Header { title: &'static str, count: usize, section: FileSection },
@@ -118,6 +151,7 @@ pub struct HyperGitView {
     pub drag_armed: Option<(i32, i32)>,
     pub dragging: bool,
     pub snap_hint: Option<DockMode>,
+    pub active_slider: Option<ActiveSlider>,
     pub orb_cx: f32,
     pub orb_cy: f32,
     suppress_click_until: Instant,
@@ -136,6 +170,7 @@ pub struct HyperGitView {
 
     active_dir: String,
     repo_root: String,
+    repo_gen: u64,
     git_status: Option<RepoStatus>,
     flat_rows: Vec<ChangeRow>,
     loading_repo: bool,
@@ -232,6 +267,7 @@ impl HyperGitView {
             drag_armed: None,
             dragging: false,
             snap_hint: None,
+            active_slider: None,
             orb_cx: 452.0,
             orb_cy: 405.0,
             suppress_click_until: Instant::now(),
@@ -249,6 +285,7 @@ impl HyperGitView {
             cfg,
             active_dir: initial_dir,
             repo_root: initial_root,
+            repo_gen: 0,
             git_status: None,
             flat_rows: Vec::new(),
             loading_repo: true,
@@ -288,8 +325,17 @@ impl HyperGitView {
             _subs: subs,
         };
 
+        {
+            let surf_i = surface_to_idx(&this.cfg.glass_style);
+            let mode_i = if this.palette.is_oled || this.cfg.theme_override != "light" { 0 } else { 1 };
+            let mot_i = motion_to_idx(&this.cfg.motion_preset);
+            let dock_i = dock_to_idx(this.cfg.dock());
+            this.rig.snap_settings(surf_i, mode_i, mot_i, dock_i, this.cfg.glass_opacity, this.cfg.glass_sheen);
+        }
         if !this.repo_root.is_empty() {
             this.trigger_status_refresh(cx);
+            this.trigger_history_refresh(cx);
+            this.trigger_branches_refresh(cx);
         }
         this.spawn_refresh_loop(cx);
         this.trigger_auth_refresh(cx);
@@ -383,6 +429,7 @@ impl HyperGitView {
             || self.diff.is_some()
             || self.confirm.is_some()
             || self.hold_preview_active
+            || self.active_slider.is_some()
             || self.busy
     }
 
@@ -394,6 +441,58 @@ impl HyperGitView {
     pub fn set_orb_hover(&mut self, amount: f32, cx: &mut Context<Self>) {
         self.rig.set_orb_hover(amount, self.motion_preset());
         cx.notify();
+    }
+
+    pub fn update_slider_from_cursor(
+        &mut self,
+        cx_px: i32,
+        win_l: i32,
+        win_r: i32,
+        scale: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sl) = self.active_slider else {
+            return;
+        };
+        let sc = scale.max(0.5);
+        // Expanded panel right edge is 12px inside win_r (dock=Right), left edge is 12px inside win_l (dock=Left), centered otherwise
+        let panel_w = 414.0;
+        let panel_l = match self.cfg.dock() {
+            DockMode::Right => (win_r as f32 / sc) - 12.0 - panel_w,
+            DockMode::Left => (win_l as f32 / sc) + 12.0,
+            _ => ((win_l + win_r) as f32 * 0.5 / sc) - panel_w * 0.5,
+        };
+        // Track spans inside 12px pane pad + 11px card pad + 10px slider pad = 33px each side
+        let track_l = panel_l + 33.0;
+        let track_w = panel_w - 66.0;
+        let cur_l = cx_px as f32 / sc;
+        let frac = ((cur_l - track_l) / track_w).clamp(0.0, 1.0);
+        match sl {
+            ActiveSlider::Opacity => {
+                let v = (0.52 + frac * (0.96 - 0.52)).clamp(0.52, 0.96);
+                if (v - self.cfg.glass_opacity).abs() > 0.002 {
+                    self.cfg.glass_opacity = v;
+                    self.rig.set_glass_opacity(v, MotionPreset::Reduced);
+                    self.reload_theme_now(Some(window), cx);
+                }
+            }
+            ActiveSlider::Sheen => {
+                let v = frac.clamp(0.0, 1.0);
+                if (v - self.cfg.glass_sheen).abs() > 0.002 {
+                    self.cfg.glass_sheen = v;
+                    self.rig.set_glass_sheen(v, MotionPreset::Reduced);
+                    self.reload_theme_now(Some(window), cx);
+                }
+            }
+        }
+    }
+
+    pub fn finish_slider(&mut self, cx: &mut Context<Self>) {
+        if self.active_slider.take().is_some() {
+            config::save(&self.cfg);
+            cx.notify();
+        }
     }
 
     pub fn sync_dock_geometry(&mut self, scale: f32, apply_clip: bool, cx: &mut Context<Self>) {
@@ -514,6 +613,7 @@ impl HyperGitView {
 
     fn set_dock_mode(&mut self, mode: DockMode, cx: &mut Context<Self>) {
         self.cfg.dock_mode = mode.as_str().into();
+        self.rig.set_dock_idx(dock_to_idx(mode), self.motion_preset());
         if mode != DockMode::Float {
             self.cfg.dock_pos_frac = 0.5;
         } else if self.cfg.float_x < -90000 {
@@ -685,7 +785,7 @@ impl HyperGitView {
         cx.spawn(async move |this, cx| {
             let mut last_theme = Instant::now() - Duration::from_secs(10);
             loop {
-                let (cfg_snap, prev_root, theme_ver) = match this.update(cx, |v, _| (v.cfg.clone(), v.repo_root.clone(), v.theme_version)) {
+                let (cfg_snap, prev_root, theme_ver, gen_snap) = match this.update(cx, |v, _| (v.cfg.clone(), v.repo_root.clone(), v.theme_version, v.repo_gen)) {
                     Ok(x) => x,
                     Err(_) => break,
                 };
@@ -719,13 +819,6 @@ impl HyperGitView {
                 };
 
                 let _ = this.update(cx, |v, cx| {
-                    let (active_dir, repo_root, status) = result;
-                    let changed_repo = repo_root != prev_root;
-                    v.active_dir = active_dir;
-                    v.repo_root = repo_root;
-                    v.git_status = status;
-                    v.rebuild_flat_rows();
-                    v.loading_repo = false;
                     if let Some((pal, themes)) = theme_update {
                         // Guard against stale async poll overwriting an explicit user theme click!
                         if v.theme_version == theme_ver {
@@ -736,8 +829,30 @@ impl HyperGitView {
                             }
                         }
                     }
-                    if changed_repo && v.tab == Tab::History {
-                        v.trigger_history_refresh(cx);
+                    // Drop stale repo poll results if the user switched repos mid-flight!
+                    if v.repo_gen == gen_snap {
+                        let (active_dir, repo_root, status) = result;
+                        let changed_repo = repo_root != prev_root;
+                        v.active_dir = active_dir;
+                        v.repo_root = repo_root;
+                        v.git_status = status;
+                        v.rebuild_flat_rows();
+                        v.loading_repo = false;
+                        if changed_repo {
+                            v.repo_gen = v.repo_gen.wrapping_add(1);
+                            v.expanded_commit = None;
+                            v.expanded_commit_files.clear();
+                            v.loading_commit_files = false;
+                            v.diff = None;
+                            v.confirm = None;
+                            v.amend = false;
+                            v.commits.clear();
+                            v.stashes.clear();
+                            v.branches.clear();
+                            v.trigger_history_refresh(cx);
+                            v.trigger_auth_refresh(cx);
+                            v.trigger_branches_refresh(cx);
+                        }
                     }
                     cx.notify();
                 });
@@ -748,14 +863,43 @@ impl HyperGitView {
         .detach();
     }
 
+    fn switch_repo(&mut self, new_root: String, cx: &mut Context<Self>) {
+        self.repo_gen = self.repo_gen.wrapping_add(1);
+        self.repo_root = new_root.clone();
+        self.active_dir = new_root.clone();
+        self.expanded_commit = None;
+        self.expanded_commit_files.clear();
+        self.loading_commit_files = false;
+        self.diff = None;
+        self.confirm = None;
+        self.amend = false;
+        self.commits.clear();
+        self.stashes.clear();
+        self.branches.clear();
+        self.flat_rows.clear();
+        self.git_status = None;
+        self.loading_repo = !new_root.is_empty();
+        if !new_root.is_empty() {
+            self.trigger_status_refresh(cx);
+            self.trigger_history_refresh(cx);
+            self.trigger_auth_refresh(cx);
+            self.trigger_branches_refresh(cx);
+        }
+        cx.notify();
+    }
+
     fn trigger_status_refresh(&mut self, cx: &mut Context<Self>) {
         let root = self.repo_root.clone();
+        let my_gen = self.repo_gen;
         if root.is_empty() {
             return;
         }
         cx.spawn(async move |this, cx| {
             let st = cx.background_executor().spawn(async move { git::get_status(&root) }).await;
             let _ = this.update(cx, |v, cx| {
+                if v.repo_gen != my_gen {
+                    return;
+                }
                 v.git_status = st;
                 v.rebuild_flat_rows();
                 v.loading_repo = false;
@@ -767,6 +911,7 @@ impl HyperGitView {
 
     fn trigger_history_refresh(&mut self, cx: &mut Context<Self>) {
         let root = self.repo_root.clone();
+        let my_gen = self.repo_gen;
         if root.is_empty() {
             return;
         }
@@ -776,6 +921,9 @@ impl HyperGitView {
                 .spawn(async move { (git::get_log(&root, 25), git::get_stashes(&root)) })
                 .await;
             let _ = this.update(cx, |v, cx| {
+                if v.repo_gen != my_gen {
+                    return;
+                }
                 v.commits = commits;
                 v.stashes = stashes;
                 cx.notify();
@@ -784,11 +932,34 @@ impl HyperGitView {
         .detach();
     }
 
+    fn trigger_branches_refresh(&mut self, cx: &mut Context<Self>) {
+        let root = self.repo_root.clone();
+        let my_gen = self.repo_gen;
+        if root.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let brs = cx.background_executor().spawn(async move { git::list_branches(&root) }).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.repo_gen != my_gen {
+                    return;
+                }
+                v.branches = brs;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn trigger_auth_refresh(&mut self, cx: &mut Context<Self>) {
         let root = self.repo_root.clone();
+        let my_gen = self.repo_gen;
         cx.spawn(async move |this, cx| {
             let st = cx.background_executor().spawn(async move { auth::get_status(&root) }).await;
             let _ = this.update(cx, |v, cx| {
+                if v.repo_gen != my_gen {
+                    return;
+                }
                 v.auth = st;
                 v.pending_seed_identity = true;
                 cx.notify();
@@ -1605,9 +1776,7 @@ impl HyperGitView {
                                                 this.cfg.locked_repo = rp.clone();
                                                 config::add_recent_repo(&mut this.cfg, &rp);
                                                 config::save(&this.cfg);
-                                                this.repo_root = rp.clone();
-                                                this.trigger_status_refresh(cx);
-                                                cx.notify();
+                                                this.switch_repo(rp.clone(), cx);
                                             }))
                                             .child(div().text_size(px(12.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(r.name.clone()))
                                             .child(div().text_size(px(10.2)).text_color(p.text_muted).truncate().child(display_path(&r.path)))
@@ -1889,11 +2058,13 @@ impl HyperGitView {
                                     .overflow_hidden()
                                     .flex()
                                     .flex_col()
-                                    // Commit header row (click toggles accordion slider!)
+                                    // Commit header row (rounded inside parent border — zero hover corner bleed!)
                                     .child(
                                         div()
                                             .id(ElementId::Name(format!("cm-{ci}").into()))
                                             .p(px(8.5))
+                                            .when(!is_open, |d| d.rounded(px(10.0)))
+                                            .when(is_open, |d| d.rounded_t(px(10.0)))
                                             .flex()
                                             .flex_col()
                                             .gap(px(4.0))
@@ -1957,6 +2128,7 @@ impl HyperGitView {
                                             div()
                                                 .opacity(0.25 + 0.75 * at)
                                                 .pt(px(slide_top.max(0.0)))
+                                                .rounded_b(px(10.0))
                                                 .border_t_1()
                                                 .border_color(p.border)
                                                 .bg(p.surface)
@@ -2409,10 +2581,18 @@ impl HyperGitView {
         label: &'static str,
         sub: Option<&'static str>,
         checked: bool,
+        slide_t: f32,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Stateful<Div> {
         let p = &self.palette;
         let hov = p.surface_hover;
+        let t = slide_t.clamp(0.0, 1.0);
+        // Subtle Apple-style elastic stretch mid-flight as the thumb glides across the track!
+        let squish = 3.0 * (1.0 - (2.0 * t - 1.0).abs());
+        let thumb_w = 14.0 + squish;
+        let thumb_left = 2.5 + (34.0 - 5.0 - thumb_w) * t;
+        let track_bg = if checked { p.accent } else { p.surface_active };
+        let track_rim = if p.is_liquid { p.liquid_lens_rim } else { p.border };
         div()
             .id(ElementId::Name(id.into()))
             .flex()
@@ -2436,23 +2616,81 @@ impl HyperGitView {
             )
             .child(
                 div()
+                    .relative()
                     .w(px(34.0))
                     .h(px(19.0))
                     .flex_shrink_0()
                     .rounded(px(99.0))
-                    .bg(if checked { p.accent } else { p.surface_active })
-                    .flex()
-                    .items_center()
-                    .px(px(2.5))
-                    .when(checked, |el| el.justify_end())
-                    .when(!checked, |el| el.justify_start())
-                    .child(div().w(px(14.0)).h(px(14.0)).rounded(px(99.0)).bg(rgb(0xFFFFFF))),
+                    .bg(track_bg)
+                    .border_1()
+                    .border_color(track_rim)
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(1.5))
+                            .left(px(thumb_left))
+                            .w(px(thumb_w))
+                            .h(px(14.0))
+                            .rounded(px(99.0))
+                            .bg(rgb(0xFFFFFF))
+                            .shadow_sm(),
+                    ),
             )
     }
 
-    fn render_settings_tab(&self, cx: &mut Context<Self>) -> AnyElement {
-        let p = self.palette.clone();
+    fn render_settings_tab(
+        &mut self,
+        surf_x: f32,
+        mode_x: f32,
+        mot_x: f32,
+        dock_x: f32,
+        op_val: f32,
+        sh_val: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let now = self.rig.now();
+        let preset = self.motion_preset();
         let autostart = platform::is_autostart_enabled();
+
+        let t_rf_theme = self.rig.sample_toggle("set-rf-theme", self.cfg.sync_rustyfiles_theme, preset, now);
+        let t_rf_font = self.rig.sample_toggle("set-rf-font", self.cfg.sync_rustyfiles_font, preset, now);
+        let t_notch = self.rig.sample_toggle("set-notch-black", self.cfg.pure_black_notch, preset, now);
+        let t_rf = self.rig.sample_toggle("set-rf", self.cfg.track_rustyfiles, preset, now);
+        let t_auto = self.rig.sample_toggle("set-auto", autostart, preset, now);
+        let t_untr = self.rig.sample_toggle("set-untr", self.cfg.show_untracked, preset, now);
+        let t_conf = self.rig.sample_toggle("set-conf", self.cfg.confirm_discard, preset, now);
+        let t_up = self.rig.sample_toggle("set-up", self.cfg.default_push_set_upstream, preset, now);
+
+        let p = self.palette.clone();
+        // Exact inner track width inside 414px panel -> 12px pane pad -> 11px card pad -> 1px border = 366px
+        let seg_w = 366.0_f32;
+        let lens_bg = p.liquid_lens_bg;
+        let lens_rim = p.liquid_lens_rim;
+        let is_liq = p.is_liquid;
+
+        let make_sliding_pill = |left: f32, slot_w: f32| {
+            div()
+                .absolute()
+                .top(px(2.0))
+                .bottom(px(2.0))
+                .left(px(left + 2.0))
+                .w(px((slot_w - 4.0).max(8.0)))
+                .rounded(px(8.0))
+                .bg(lens_bg)
+                .border_1()
+                .border_color(lens_rim)
+                .when(is_liq, |el| {
+                    el.shadow_sm().child(
+                        div()
+                            .absolute()
+                            .top(px(0.5))
+                            .left(px(8.0))
+                            .right(px(8.0))
+                            .h(px(1.0))
+                            .bg(rgba(0xFFFFFFB8)),
+                    )
+                })
+        };
 
         div()
             .id("settings-scroll")
@@ -2476,7 +2714,7 @@ impl HyperGitView {
                             format!("Custom · {} · {}", p.active_theme_label, p.active_surface_label)
                         };
                         let cur_surface = theme::normalize_surface(&self.cfg.glass_style);
-                        let dark_active = self.cfg.theme_override != "light";
+                        let dark_active = p.is_oled || self.cfg.theme_override != "light";
                         let show_manual_pickers = !syncing_rf;
 
                         let builtin_list: Vec<ThemeEntry> = self.available_themes.iter().filter(|t| t.source == ThemeSource::BuiltIn).cloned().collect();
@@ -2568,6 +2806,15 @@ impl HyperGitView {
                             .map(|(c, _)| c)
                             .unwrap_or(0x10141E);
 
+                        let surf_slot_w = (seg_w - 2.0) / 5.0;
+                        let mode_slot_w = (seg_w - 2.0) / 2.0;
+
+                        let op_frac = ((op_val - 0.52) / (0.96 - 0.52)).clamp(0.0, 1.0);
+                        let sh_frac = sh_val.clamp(0.0, 1.0);
+                        let slider_track_w = seg_w - 20.0;
+                        let op_active = self.active_slider == Some(ActiveSlider::Opacity);
+                        let sh_active = self.active_slider == Some(ActiveSlider::Sheen);
+
                         div()
                             .p(px(11.0))
                             .rounded(px(14.0))
@@ -2628,6 +2875,7 @@ impl HyperGitView {
                                     "RustyFiles not detected — using standalone themes"
                                 }),
                                 self.cfg.sync_rustyfiles_theme,
+                                t_rf_theme,
                                 cx.listener(|this, _, window, cx| {
                                     this.cfg.sync_rustyfiles_theme = !this.cfg.sync_rustyfiles_theme;
                                     if !this.cfg.sync_rustyfiles_theme {
@@ -2635,6 +2883,8 @@ impl HyperGitView {
                                         this.cfg.rustyfiles_theme_pick = this.palette.active_theme_id.clone();
                                     }
                                     config::save(&this.cfg);
+                                    let mi = if this.palette.is_oled || this.cfg.theme_override != "light" { 0 } else { 1 };
+                                    this.rig.set_mode_idx(mi, this.motion_preset());
                                     this.reload_theme_now(Some(window), cx);
                                 }),
                             ))
@@ -2644,6 +2894,7 @@ impl HyperGitView {
                                     "Match RustyFiles UI font",
                                     Some("Use RustyFiles' configured font family"),
                                     self.cfg.sync_rustyfiles_font,
+                                    t_rf_font,
                                     cx.listener(|this, _, window, cx| {
                                         this.cfg.sync_rustyfiles_font = !this.cfg.sync_rustyfiles_font;
                                         config::save(&this.cfg);
@@ -2656,6 +2907,7 @@ impl HyperGitView {
                                 "Pure black notch island",
                                 Some("MacBook-style #000 pill, no edges, indicators only"),
                                 self.cfg.pure_black_notch,
+                                t_notch,
                                 cx.listener(|this, _, _, cx| {
                                     this.cfg.pure_black_notch = !this.cfg.pure_black_notch;
                                     config::save(&this.cfg);
@@ -2664,7 +2916,7 @@ impl HyperGitView {
                                     cx.notify();
                                 }),
                             ))
-                            // HyperGit's own honest Surface Style picker (always available!)
+                            // Universal Spring-Sliding SURFACE STYLE Control!
                             .child(
                                 div()
                                     .flex()
@@ -2674,93 +2926,230 @@ impl HyperGitView {
                                     .child(div().text_size(px(10.0)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("SURFACE STYLE"))
                                     .child(
                                         div()
-                                            .flex()
-                                            .gap(px(3.5))
-                                            .p(px(3.0))
+                                            .relative()
+                                            .w(px(seg_w))
+                                            .h(px(30.0))
                                             .rounded(px(10.0))
                                             .bg(p.input_bg)
                                             .border_1()
                                             .border_color(p.border)
+                                            .flex()
+                                            .items_center()
+                                            .child(make_sliding_pill(surf_x.clamp(0.0, 4.0) * surf_slot_w, surf_slot_w))
                                             .children([
-                                                ("obsidian", "Obsidian"),
-                                                ("frosted", "Frosted"),
-                                                ("tinted", "Tint"),
-                                                ("solid", "Solid"),
-                                                ("oled", "OLED"),
-                                            ].into_iter().map(|(val, lbl)| {
+                                                (0usize, "obsidian", "Obsidian"),
+                                                (1usize, "liquid", "Liquid"),
+                                                (2usize, "tinted", "Tint"),
+                                                (3usize, "solid", "Solid"),
+                                                (4usize, "oled", "OLED"),
+                                            ].into_iter().map(|(ix, val, lbl)| {
                                                 let active = cur_surface == val;
-                                                let hov = p.surface_hover;
                                                 div()
                                                     .id(ElementId::Name(format!("surf-{val}").into()))
-                                                    .flex_1()
-                                                    .py(px(5.0))
-                                                    .rounded(px(7.5))
-                                                    .bg(if active { p.tab_pill_bg } else { Hsla::from(rgba(0)) })
-                                                    .border_1()
-                                                    .border_color(if active { p.accent_border } else { Hsla::from(rgba(0)) })
+                                                    .w(px(surf_slot_w))
+                                                    .h_full()
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .text_size(px(10.1))
+                                                    .text_size(px(10.2))
                                                     .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                                    .text_color(if active { p.accent } else { p.text_dim })
+                                                    .text_color(if active { if is_liq { p.text } else { p.accent } } else { p.text_dim })
                                                     .cursor_pointer()
-                                                    .hover(move |s| if active { s } else { s.bg(hov) })
+                                                    .hover(|s| if active { s } else { s.text_color(p.text) })
                                                     .on_click(cx.listener(move |this, _, window, cx| {
                                                         this.cfg.glass_style = val.into();
                                                         config::save(&this.cfg);
+                                                        this.rig.set_surface_idx(ix, this.motion_preset());
+                                                        if val == "oled" {
+                                                            this.rig.set_mode_idx(0, this.motion_preset());
+                                                        } else {
+                                                            let mi = if this.cfg.theme_override != "light" { 0 } else { 1 };
+                                                            this.rig.set_mode_idx(mi, this.motion_preset());
+                                                        }
                                                         this.reload_theme_now(Some(window), cx);
                                                     }))
                                                     .child(lbl)
                                             })),
                                     ),
                             )
-                            // Mode picker (only when not mirroring RustyFiles mode)
+                            // Liquid Glass Magnifier Sliders (live opacity + watery refraction sheen!)
+                            .when(cur_surface == "liquid", |el| {
+                                el.child(
+                                    div()
+                                        .p(px(9.0))
+                                        .rounded(px(12.0))
+                                        .bg(p.input_bg)
+                                        .border_1()
+                                        .border_color(p.liquid_lens_rim)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(9.0))
+                                        // Glass Opacity Slider
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(5.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .text_size(px(10.0))
+                                                        .child(div().font_weight(FontWeight::MEDIUM).text_color(p.text_dim).child("Glass Opacity"))
+                                                        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.accent).child(format!("{}%", (op_val * 100.0).round() as i32))),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("slider-opacity")
+                                                        .relative()
+                                                        .w(px(slider_track_w))
+                                                        .h(px(22.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .cursor_pointer()
+                                                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                                            this.active_slider = Some(ActiveSlider::Opacity);
+                                                            let (cx_px, _) = platform::cursor_pos();
+                                                            let (l, _, r, _) = platform::window_rect(this.hwnd);
+                                                            this.update_slider_from_cursor(cx_px, l, r, this.scale, window, cx);
+                                                        }))
+                                                        .child(div().w_full().h(px(5.0)).rounded(px(99.0)).bg(rgba(0xFFFFFF22)))
+                                                        .child(div().absolute().left_0().w(px((slider_track_w * op_frac).max(4.0))).h(px(5.0)).rounded(px(99.0)).bg(p.accent))
+                                                        .child({
+                                                            let sz = if op_active { 21.0 } else { 18.0 };
+                                                            div()
+                                                                .absolute()
+                                                                .left(px(((slider_track_w - sz) * op_frac).max(0.0)))
+                                                                .w(px(sz))
+                                                                .h(px(sz))
+                                                                .rounded(px(99.0))
+                                                                .bg(p.liquid_lens_bg)
+                                                                .border_1()
+                                                                .border_color(rgba(0xFFFFFFEC))
+                                                                .shadow_sm()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(rgb(0xFFFFFF)))
+                                                        }),
+                                                ),
+                                        )
+                                        // Refraction Sheen Slider
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(5.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .text_size(px(10.0))
+                                                        .child(div().font_weight(FontWeight::MEDIUM).text_color(p.text_dim).child("Refraction Sheen"))
+                                                        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.accent).child(format!("{}%", (sh_val * 100.0).round() as i32))),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("slider-sheen")
+                                                        .relative()
+                                                        .w(px(slider_track_w))
+                                                        .h(px(22.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .cursor_pointer()
+                                                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                                            this.active_slider = Some(ActiveSlider::Sheen);
+                                                            let (cx_px, _) = platform::cursor_pos();
+                                                            let (l, _, r, _) = platform::window_rect(this.hwnd);
+                                                            this.update_slider_from_cursor(cx_px, l, r, this.scale, window, cx);
+                                                        }))
+                                                        .child(div().w_full().h(px(5.0)).rounded(px(99.0)).bg(rgba(0xFFFFFF22)))
+                                                        .child(div().absolute().left_0().w(px((slider_track_w * sh_frac).max(4.0))).h(px(5.0)).rounded(px(99.0)).bg(p.accent))
+                                                        .child({
+                                                            let sz = if sh_active { 21.0 } else { 18.0 };
+                                                            div()
+                                                                .absolute()
+                                                                .left(px(((slider_track_w - sz) * sh_frac).max(0.0)))
+                                                                .w(px(sz))
+                                                                .h(px(sz))
+                                                                .rounded(px(99.0))
+                                                                .bg(p.liquid_lens_bg)
+                                                                .border_1()
+                                                                .border_color(rgba(0xFFFFFFEC))
+                                                                .shadow_sm()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(rgb(0xFFFFFF)))
+                                                        }),
+                                                ),
+                                        ),
+                                )
+                            })
+                            // Universal Spring-Sliding MODE Control (OLED grays out Light!)
                             .when(show_manual_pickers, |el| {
+                                let oled_lock = p.is_oled;
+                                let pill_pos = if oled_lock { 0.0 } else { mode_x.clamp(0.0, 1.0) };
                                 el.child(
                                     div()
                                         .flex()
                                         .flex_col()
                                         .gap(px(4.0))
-                                        .child(div().text_size(px(10.0)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("MODE"))
                                         .child(
                                             div()
                                                 .flex()
-                                                .gap(px(4.0))
-                                                .p(px(3.0))
+                                                .items_center()
+                                                .justify_between()
+                                                .child(div().text_size(px(10.0)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("MODE"))
+                                                .when(oled_lock, |row| {
+                                                    row.child(div().text_size(px(9.6)).text_color(p.text_muted).child("Dark only in OLED"))
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .w(px(seg_w))
+                                                .h(px(30.0))
                                                 .rounded(px(10.0))
                                                 .bg(p.input_bg)
                                                 .border_1()
                                                 .border_color(p.border)
+                                                .flex()
+                                                .items_center()
+                                                .child(make_sliding_pill(pill_pos * mode_slot_w, mode_slot_w))
                                                 .children([
-                                                    ("dark", "Dark", IconName::Moon),
-                                                    ("light", "Light", IconName::Sun),
-                                                ].into_iter().map(|(val, lbl, ic)| {
-                                                    let active = (val == "dark") == dark_active;
-                                                    let hov = p.surface_hover;
+                                                    (0usize, "dark", "Dark", IconName::Moon),
+                                                    (1usize, "light", "Light", IconName::Sun),
+                                                ].into_iter().map(|(ix, val, lbl, ic)| {
+                                                    let disabled = oled_lock && val == "light";
+                                                    let active = (val == "dark") == dark_active && !disabled;
                                                     div()
                                                         .id(ElementId::Name(format!("mode-{val}").into()))
-                                                        .flex_1()
-                                                        .py(px(5.0))
-                                                        .rounded(px(7.5))
-                                                        .bg(if active { p.tab_pill_bg } else { Hsla::from(rgba(0)) })
-                                                        .border_1()
-                                                        .border_color(if active { p.accent_border } else { Hsla::from(rgba(0)) })
+                                                        .w(px(mode_slot_w))
+                                                        .h_full()
+                                                        .opacity(if disabled { 0.30 } else { 1.0 })
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
-                                                        .gap(px(4.0))
+                                                        .gap(px(4.5))
                                                         .text_size(px(11.0))
                                                         .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                                        .text_color(if active { p.accent } else { p.text_dim })
-                                                        .cursor_pointer()
-                                                        .hover(move |s| if active { s } else { s.bg(hov) })
+                                                        .text_color(if active { if is_liq { p.text } else { p.accent } } else { p.text_dim })
+                                                        .when(!disabled, |d| d.cursor_pointer().hover(|s| if active { s } else { s.text_color(p.text) }))
+                                                        .when(disabled, |d| d.cursor_default())
                                                         .on_click(cx.listener(move |this, _, window, cx| {
+                                                            if disabled {
+                                                                this.notify_toast(ToastKind::Info, "OLED is dark-only", "Switch to Obsidian, Liquid, Tint, or Solid for Light mode.", false, cx);
+                                                                return;
+                                                            }
                                                             this.cfg.theme_override = val.into();
                                                             config::save(&this.cfg);
+                                                            this.rig.set_mode_idx(ix, this.motion_preset());
                                                             this.reload_theme_now(Some(window), cx);
                                                         }))
-                                                        .child(vec_icon(ic, 11.5, if active { p.accent } else { p.text_dim }))
+                                                        .child(vec_icon(ic, 11.5, if active { if is_liq { p.text } else { p.accent } } else { p.text_dim }))
                                                         .child(lbl)
                                                 })),
                                         ),
@@ -2883,7 +3272,6 @@ impl HyperGitView {
                                                                 ),
                                                         ),
                                                 )
-                                                // Live preview chip
                                                 .child(
                                                     div()
                                                         .flex()
@@ -2925,7 +3313,6 @@ impl HyperGitView {
                                                 ),
                                         )
                                     })
-                                    // Built-in themes (always available standalone)
                                     .child(
                                         div()
                                             .flex()
@@ -2933,7 +3320,6 @@ impl HyperGitView {
                                             .gap(px(4.5))
                                             .children(builtin_list.into_iter().enumerate().map(|(i, th)| render_swatch_chip(self, format!("bi-th-{i}"), th, false, cx))),
                                     )
-                                    // User custom themes
                                     .when(!custom_list.is_empty(), |el| {
                                         el.child(div().text_size(px(9.4)).text_color(p.text_muted).child("CUSTOM"))
                                             .child(
@@ -2944,7 +3330,6 @@ impl HyperGitView {
                                                     .children(custom_list.into_iter().enumerate().map(|(i, th)| render_swatch_chip(self, format!("cu-th-{i}"), th, true, cx))),
                                             )
                                     })
-                                    // RustyFiles theme packs
                                     .when(!rf_list.is_empty(), |el| {
                                         el.child(div().text_size(px(9.4)).text_color(p.text_muted).child("RUSTYFILES PACKS"))
                                             .child(
@@ -2957,8 +3342,9 @@ impl HyperGitView {
                                     }),
                             )
                     })
-                    // ---- MOTION & FEEL ----
-                    .child(
+                    // ---- MOTION & FEEL (Universal Spring-Sliding!) ----
+                    .child({
+                        let mot_slot_w = (seg_w - 2.0) / 3.0;
                         div()
                             .p(px(11.0))
                             .rounded(px(14.0))
@@ -2978,48 +3364,48 @@ impl HyperGitView {
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .gap(px(4.0))
-                                    .p(px(3.0))
+                                    .relative()
+                                    .w(px(seg_w))
+                                    .h(px(30.0))
                                     .rounded(px(10.0))
                                     .bg(p.input_bg)
                                     .border_1()
                                     .border_color(p.border)
+                                    .flex()
+                                    .items_center()
+                                    .child(make_sliding_pill(mot_x.clamp(0.0, 2.0) * mot_slot_w, mot_slot_w))
                                     .children([
-                                        ("dynamic", "Dynamic Island"),
-                                        ("snappy", "Snappy"),
-                                        ("reduced", "Reduced"),
-                                    ].into_iter().map(|(val, lbl)| {
+                                        (0usize, "dynamic", "Dynamic Island"),
+                                        (1usize, "snappy", "Snappy"),
+                                        (2usize, "reduced", "Reduced"),
+                                    ].into_iter().map(|(ix, val, lbl)| {
                                         let active = self.cfg.motion_preset == val;
-                                        let hov = p.surface_hover;
                                         div()
                                             .id(ElementId::Name(format!("mot-{val}").into()))
-                                            .flex_1()
-                                            .py(px(5.0))
-                                            .rounded(px(7.5))
-                                            .bg(if active { p.tab_pill_bg } else { Hsla::from(rgba(0)) })
-                                            .border_1()
-                                            .border_color(if active { p.accent_border } else { Hsla::from(rgba(0)) })
+                                            .w(px(mot_slot_w))
+                                            .h_full()
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_size(px(11.0))
+                                            .text_size(px(10.8))
                                             .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                            .text_color(if active { p.accent } else { p.text_dim })
+                                            .text_color(if active { if is_liq { p.text } else { p.accent } } else { p.text_dim })
                                             .cursor_pointer()
-                                            .hover(move |s| if active { s } else { s.bg(hov) })
+                                            .hover(|s| if active { s } else { s.text_color(p.text) })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.cfg.motion_preset = val.into();
                                                 config::save(&this.cfg);
+                                                this.rig.set_motion_idx(ix, this.motion_preset());
                                                 this.toast(format!("Motion set to {lbl}"), true, false, cx);
                                                 cx.notify();
                                             }))
                                             .child(lbl)
                                     })),
-                            ),
-                    )
+                            )
+                    })
                     // ---- TRACKING & BEHAVIOR ----
-                    .child(
+                    .child({
+                        let dock_slot_w = (seg_w - 2.0) / 4.0;
                         div()
                             .p(px(11.0))
                             .rounded(px(14.0))
@@ -3038,34 +3424,34 @@ impl HyperGitView {
                                     .child(vec_icon(IconName::SlidersHorizontal, 13.5, p.accent))
                                     .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Behavior")),
                             )
-                            .child(self.setting_toggle("set-rf", "Follow active RustyFiles folder", None, self.cfg.track_rustyfiles, cx.listener(|this, _, _, cx| {
+                            .child(self.setting_toggle("set-rf", "Follow active RustyFiles folder", None, self.cfg.track_rustyfiles, t_rf, cx.listener(|this, _, _, cx| {
                                 this.cfg.track_rustyfiles = !this.cfg.track_rustyfiles;
                                 if this.cfg.track_rustyfiles { this.cfg.locked_repo.clear(); }
                                 config::save(&this.cfg);
                                 cx.notify();
                             })))
-                            .child(self.setting_toggle("set-auto", "Launch at Windows sign-in", None, autostart, cx.listener(move |this, _, _, cx| {
+                            .child(self.setting_toggle("set-auto", "Launch at Windows sign-in", None, autostart, t_auto, cx.listener(move |this, _, _, cx| {
                                 let ok = platform::set_autostart(!autostart);
                                 this.toast(if ok && !autostart { "Auto-start enabled" } else { "Auto-start disabled" }, ok, false, cx);
                                 cx.notify();
                             })))
-                            .child(self.setting_toggle("set-untr", "Show untracked files", None, self.cfg.show_untracked, cx.listener(|this, _, _, cx| {
+                            .child(self.setting_toggle("set-untr", "Show untracked files", None, self.cfg.show_untracked, t_untr, cx.listener(|this, _, _, cx| {
                                 this.cfg.show_untracked = !this.cfg.show_untracked;
                                 config::save(&this.cfg);
                                 this.rebuild_flat_rows();
                                 cx.notify();
                             })))
-                            .child(self.setting_toggle("set-conf", "Confirm before discarding", None, self.cfg.confirm_discard, cx.listener(|this, _, _, cx| {
+                            .child(self.setting_toggle("set-conf", "Confirm before discarding", None, self.cfg.confirm_discard, t_conf, cx.listener(|this, _, _, cx| {
                                 this.cfg.confirm_discard = !this.cfg.confirm_discard;
                                 config::save(&this.cfg);
                                 cx.notify();
                             })))
-                            .child(self.setting_toggle("set-up", "Auto-set upstream on first push", None, self.cfg.default_push_set_upstream, cx.listener(|this, _, _, cx| {
+                            .child(self.setting_toggle("set-up", "Auto-set upstream on first push", None, self.cfg.default_push_set_upstream, t_up, cx.listener(|this, _, _, cx| {
                                 this.cfg.default_push_set_upstream = !this.cfg.default_push_set_upstream;
                                 config::save(&this.cfg);
                                 cx.notify();
                             })))
-                            // 4-Way Island Dock Picker
+                            // Universal Spring-Sliding 4-Way Island Dock Picker!
                             .child(
                                 div()
                                     .flex()
@@ -3078,13 +3464,16 @@ impl HyperGitView {
                                     .child(div().text_size(px(10.3)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("ISLAND POSITION"))
                                     .child(
                                         div()
-                                            .flex()
-                                            .gap(px(4.0))
-                                            .p(px(3.0))
+                                            .relative()
+                                            .w(px(seg_w))
+                                            .h(px(30.0))
                                             .rounded(px(10.0))
                                             .bg(p.input_bg)
                                             .border_1()
                                             .border_color(p.border)
+                                            .flex()
+                                            .items_center()
+                                            .child(make_sliding_pill(dock_x.clamp(0.0, 3.0) * dock_slot_w, dock_slot_w))
                                             .children([
                                                 (DockMode::Right, "Right", IconName::PanelRight),
                                                 (DockMode::Left, "Left", IconName::PanelLeft),
@@ -3092,34 +3481,29 @@ impl HyperGitView {
                                                 (DockMode::Float, "Float", IconName::CircleDot),
                                             ].into_iter().map(|(mode, lbl, ic)| {
                                                 let active = self.cfg.dock() == mode;
-                                                let hov = p.surface_hover;
                                                 div()
                                                     .id(ElementId::Name(format!("dock-{lbl}").into()))
-                                                    .flex_1()
-                                                    .py(px(5.0))
-                                                    .rounded(px(7.5))
-                                                    .bg(if active { p.tab_pill_bg } else { Hsla::from(rgba(0)) })
-                                                    .border_1()
-                                                    .border_color(if active { p.accent_border } else { Hsla::from(rgba(0)) })
+                                                    .w(px(dock_slot_w))
+                                                    .h_full()
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
                                                     .gap(px(3.5))
                                                     .text_size(px(10.8))
                                                     .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                                    .text_color(if active { p.accent } else { p.text_dim })
+                                                    .text_color(if active { if is_liq { p.text } else { p.accent } } else { p.text_dim })
                                                     .cursor_pointer()
-                                                    .hover(move |s| if active { s } else { s.bg(hov) })
+                                                    .hover(|s| if active { s } else { s.text_color(p.text) })
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.set_dock_mode(mode, cx);
                                                     }))
-                                                    .child(vec_icon(ic, 11.5, if active { p.accent } else { p.text_dim }))
+                                                    .child(vec_icon(ic, 11.5, if active { if is_liq { p.text } else { p.accent } } else { p.text_dim }))
                                                     .child(lbl)
                                             })),
                                     )
                                     .child(div().text_size(px(10.0)).text_color(p.text_muted).child("Tip: drag the pill/circle or header grip anywhere to snap or float.")),
-                            ),
-                    )
+                            )
+                    })
                     // ---- FOOTER / QUIT ----
                     .child(
                         div()
@@ -3137,7 +3521,7 @@ impl HyperGitView {
                                     .items_center()
                                     .justify_between()
                                     .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("HyperGit Native GPUI"))
-                                    .child(div().text_size(px(10.5)).text_color(p.text_muted).child("v0.7.0 · DX11 · 240Hz")),
+                                    .child(div().text_size(px(10.5)).text_color(p.text_muted).child("v0.8.0 · DX11 · 240Hz")),
                             )
                             .child(div().text_size(px(10.8)).text_color(p.text_dim).child("Toggle anytime with Ctrl+Alt+G. Rendered natively on rf-gpui DirectX 11."))
                             .child(
@@ -3157,7 +3541,26 @@ impl HyperGitView {
             .into_any_element()
     }
 
-    fn render_panel(&self, w_clamped: f32, c_t: f32, tab_x: f32, tab_fade: f32, acc_t: f32, diff_t: f32, pop_t: f32, toast_t: f32, celeb_t: f32, commit_focused: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_panel(
+        &mut self,
+        w_clamped: f32,
+        c_t: f32,
+        tab_x: f32,
+        tab_fade: f32,
+        acc_t: f32,
+        diff_t: f32,
+        pop_t: f32,
+        toast_t: f32,
+        celeb_t: f32,
+        surf_x: f32,
+        mode_x: f32,
+        mot_x: f32,
+        dock_x: f32,
+        op_val: f32,
+        sh_val: f32,
+        commit_focused: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = self.palette.clone();
         let is_locked = !self.cfg.locked_repo.is_empty();
         let repo_title = self
@@ -3207,7 +3610,20 @@ impl HyperGitView {
                     .h(px(1.0))
                     .bg(p.specular_rim),
             )
-            .when(p.is_frosted || p.is_tinted, |el| {
+            .when(p.is_liquid, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(1.0))
+                        .left(px(1.0))
+                        .right(px(1.0))
+                        .h(px(28.0))
+                        .rounded_t(px(21.0))
+                        .opacity(((w_clamped - 0.85) / 0.15).clamp(0.0, 1.0))
+                        .bg(p.liquid_caustic),
+                )
+            })
+            .when(p.is_liquid || p.is_tinted, |el| {
                 el.child(
                     div()
                         .absolute()
@@ -3527,7 +3943,7 @@ impl HyperGitView {
                                 Tab::Changes => self.render_changes_tab(commit_focused, cx),
                                 Tab::History => self.render_history_tab(acc_t, cx),
                                 Tab::Accounts => self.render_accounts_tab(cx),
-                                Tab::Settings => self.render_settings_tab(cx),
+                                Tab::Settings => self.render_settings_tab(surf_x, mode_x, mot_x, dock_x, op_val, sh_val, cx),
                             }),
                     )
             })
@@ -3564,6 +3980,17 @@ impl HyperGitView {
                                     this.repo_popover = false;
                                     this.rig.set_popover_open(false, this.motion_preset());
                                     this.toast("Tracking active RustyFiles folder", true, false, cx);
+                                    cx.spawn(async move |this, cx| {
+                                        let found = cx.background_executor().spawn(async move {
+                                            let mut tr = RustyFilesTracker::new();
+                                            tr.active_directory().0.and_then(|d| git::find_repo_root(&d)).unwrap_or_default()
+                                        }).await;
+                                        let _ = this.update(cx, |v, cx| {
+                                            if v.cfg.track_rustyfiles && v.cfg.locked_repo.is_empty() && found != v.repo_root {
+                                                v.switch_repo(found, cx);
+                                            }
+                                        });
+                                    }).detach();
                                     cx.notify();
                                 }))),
                         )
@@ -3582,11 +4009,9 @@ impl HyperGitView {
                                     this.cfg.locked_repo = rp.clone();
                                     config::add_recent_repo(&mut this.cfg, &rp);
                                     config::save(&this.cfg);
-                                    this.repo_root = rp.clone();
                                     this.repo_popover = false;
                                     this.rig.set_popover_open(false, this.motion_preset());
-                                    this.trigger_status_refresh(cx);
-                                    cx.notify();
+                                    this.switch_repo(rp.clone(), cx);
                                 }))
                                 .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(if active { p.accent } else { p.text }).child(r.name.clone()))
                                 .child(div().text_size(px(10.0)).text_color(p.text_muted).truncate().child(display_path(&r.path)))
@@ -3695,6 +4120,7 @@ impl HyperGitView {
                                 .id("diff-scroll")
                                 .flex_1()
                                 .min_h_0()
+                                .rounded_b(px(21.0))
                                 .overflow_y_scroll()
                                 .py(px(8.0))
                                 .children(d.lines.iter().take(600).map(|ln| {
@@ -3883,11 +4309,14 @@ impl HyperGitView {
                                             t.child(vec_icon(IconName::X, 12.0, p.text_muted))
                                         }),
                                 )
-                                // Bottom 2px auto-dismiss countdown progress bar
+                                // Bottom 2px auto-dismiss countdown progress bar (inset inside rounded corner)
                                 .child(
                                     div()
-                                        .w(px(bar_w))
+                                        .mx(px(10.0))
+                                        .mb(px(1.5))
+                                        .w(px((bar_w - 20.0).max(0.0)))
                                         .h(px(2.0))
+                                        .rounded(px(99.0))
                                         .bg(tone)
                                         .opacity(0.85),
                                 ),
@@ -3913,6 +4342,23 @@ impl HyperGitView {
                         }),
                 )
             })
+            // Topmost invisible scroll-lock shield while holding Diff button:
+            // freezes History/Changes scroll completely & forwards wheel directly to center-screen popup!
+            .when(self.hold_preview_active, |el| {
+                el.child(
+                    div()
+                        .id("hold-scroll-lock")
+                        .absolute()
+                        .inset_0()
+                        .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                            let dy = f32::from(ev.delta.pixel_delta(px(42.0)).y);
+                            if let Some(ref handle) = this.hold_popup {
+                                let _ = handle.update(cx, |pv, _, cx| pv.scroll_by(-dy, cx));
+                            }
+                            cx.stop_propagation();
+                        })),
+                )
+            })
             .into_any_element()
     }
 }
@@ -3935,6 +4381,12 @@ impl Render for HyperGitView {
         let celeb_t = self.rig.celebrate.sample(now);
         let flash_t = self.rig.pill_flash.sample(now).clamp(0.0, 1.0);
         let acc_t = self.rig.commit_accordion.sample(now);
+        let surf_x = self.rig.surface_idx.sample(now);
+        let mode_x = self.rig.mode_idx.sample(now);
+        let mot_x = self.rig.motion_idx.sample(now);
+        let dock_x = self.rig.dock_idx.sample(now);
+        let op_val = self.rig.glass_opacity.sample(now);
+        let sh_val = self.rig.glass_sheen.sample(now);
 
         if diff_t <= 0.01 && !self.rig.diff_drawer.is_moving() && self.rig.diff_drawer.target() == 0.0 {
             self.diff = None;
@@ -4392,7 +4844,7 @@ impl Render for HyperGitView {
                             .top(px((cur_h - target_h) * 0.5))
                             .w(px(target_w))
                             .h(px(target_h))
-                            .child(self.render_panel(w_clamped, content_alpha, tab_x, tab_fade, acc_t, diff_t, pop_t, toast_t, celeb_t, commit_focused, cx)),
+                            .child(self.render_panel(w_clamped, content_alpha, tab_x, tab_fade, acc_t, diff_t, pop_t, toast_t, celeb_t, surf_x, mode_x, mot_x, dock_x, op_val, sh_val, commit_focused, cx)),
                     )
                 }),
         )

@@ -217,6 +217,18 @@ fn main() {
                                 return;
                             }
 
+                            // ---- 0b. Active Liquid Glass magnifier slider drag ----
+                            if v.active_slider.is_some() {
+                                if lmb {
+                                    v.update_slider_from_cursor(cx_px, l, r, scale, window, cx);
+                                } else {
+                                    v.finish_slider(cx);
+                                }
+                                enter_since = None;
+                                leave_since = None;
+                                return;
+                            }
+
                             // ---- 1. Handle armed drag (distinguishes click vs drag with 6px threshold) ----
                             if let Some((sx, sy)) = v.drag_armed {
                                 if !lmb {

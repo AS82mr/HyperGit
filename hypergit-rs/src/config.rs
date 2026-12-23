@@ -46,7 +46,9 @@ pub struct Config {
     pub pure_black_notch: bool,        // Pure #000000 MacBook-style notch with no edges & indicators only
     pub rustyfiles_theme_pick: String, // "builtin:*" | "custom:<folder>" | "rf:<folder>"
     pub theme_override: String,        // "dark" | "light"
-    pub glass_style: String,           // "obsidian" | "frosted" | "tinted" | "solid" | "oled"
+    pub glass_style: String,           // "obsidian" | "liquid" | "tinted" | "solid" | "oled"
+    pub glass_opacity: f32,            // 0.52..=0.96 (Liquid Glass translucency)
+    pub glass_sheen: f32,              // 0.0..=1.0 (Liquid Glass specular refraction sheen)
     pub motion_preset: String,         // "dynamic" | "snappy" | "reduced"
     pub hover_dwell_ms: u64,
     pub collapse_delay_ms: u64,
@@ -75,6 +77,8 @@ impl Default for Config {
             rustyfiles_theme_pick: "builtin:default".into(),
             theme_override: "dark".into(),
             glass_style: "obsidian".into(),
+            glass_opacity: 0.78,
+            glass_sheen: 0.68,
             motion_preset: "dynamic".into(),
             hover_dwell_ms: 25,
             collapse_delay_ms: 340,
@@ -109,15 +113,17 @@ pub fn load() -> Config {
             if cfg.hover_dwell_ms >= 60 {
                 cfg.hover_dwell_ms = 25;
             }
-            // Migrate legacy v0.3–v0.6 surface & theme names to HyperGit's standalone schema
+            // Migrate legacy v0.3–v0.7 surface & theme names to HyperGit's standalone schema
             cfg.glass_style = match cfg.glass_style.trim().to_ascii_lowercase().as_str() {
                 "auto" | "mica" | "micaalt" => "obsidian".into(),
-                "acrylic" => "frosted".into(),
-                "hyperglass" | "glass" | "tint" => "tinted".into(),
+                "liquid" | "frosted" | "acrylic" => "liquid".into(),
+                "hyperglass" | "glass" | "tint" | "tinted" => "tinted".into(),
                 "oledblack" => "oled".into(),
-                "obsidian" | "frosted" | "tinted" | "solid" | "oled" => cfg.glass_style.trim().to_ascii_lowercase(),
+                "obsidian" | "solid" | "oled" => cfg.glass_style.trim().to_ascii_lowercase(),
                 _ => "obsidian".into(),
             };
+            cfg.glass_opacity = cfg.glass_opacity.clamp(0.52, 0.96);
+            cfg.glass_sheen = cfg.glass_sheen.clamp(0.0, 1.0);
             if cfg.theme_override == "auto" {
                 cfg.theme_override = "dark".into();
             }
