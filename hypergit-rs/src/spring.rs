@@ -1,0 +1,324 @@
+//! Closed-form analytic damped springs for Apple Dynamic Island–grade 240 Hz motion.
+//!
+//! Evaluating the exact analytical solution `x(t), v(t)` against monotonic wall-clock time
+//! guarantees silky, frame-rate-independent curves at 60–240 Hz with velocity-preserving
+//! mid-flight reversals (hover in -> leave -> hover in).
+
+use std::time::Instant;
+
+const REST_DISTANCE: f64 = 4e-4;
+const REST_SPEED: f64 = 4e-3;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpringSpec {
+    /// Natural angular frequency in rad/s (higher = quicker response).
+    pub omega: f64,
+    /// Damping ratio (< 1.0 = organic Apple bounce, 1.0 = critically damped, > 1.0 = overdamped).
+    pub zeta: f64,
+}
+
+impl SpringSpec {
+    pub const fn new(omega: f64, zeta: f64) -> Self {
+        Self { omega, zeta }
+    }
+
+    pub const fn critical(omega: f64) -> Self {
+        Self { omega, zeta: 1.0 }
+    }
+
+    pub fn eval(self, x0: f64, v0: f64, target: f64, t: f64) -> (f64, f64) {
+        let t = t.max(0.0);
+        let a = x0 - target;
+        let (w, z) = (self.omega.max(1e-6), self.zeta.max(1e-6));
+        if (z - 1.0).abs() < 1e-6 {
+            let b = v0 + w * a;
+            let e = (-w * t).exp();
+            return (target + (a + b * t) * e, (b - w * (a + b * t)) * e);
+        }
+        if z < 1.0 {
+            let wd = w * (1.0 - z * z).sqrt();
+            let k = z * w;
+            let b = (v0 + k * a) / wd;
+            let e = (-k * t).exp();
+            let (s, c) = (wd * t).sin_cos();
+            let x = target + e * (a * c + b * s);
+            let v = e * ((b * wd - k * a) * c - (a * wd + k * b) * s);
+            return (x, v);
+        }
+        let root = (z * z - 1.0).sqrt();
+        let (r1, r2) = (-w * (z - root), -w * (z + root));
+        let c2 = (v0 - r1 * a) / (r2 - r1);
+        let c1 = a - c2;
+        let (e1, e2) = ((r1 * t).exp(), (r2 * t).exp());
+        (target + c1 * e1 + c2 * e2, c1 * r1 * e1 + c2 * r2 * e2)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Motion {
+    spec: SpringSpec,
+    from: f64,
+    speed: f64,
+    target: f64,
+    start: f64,
+    settled: bool,
+}
+
+impl Motion {
+    pub fn at(spec: SpringSpec, value: f32) -> Self {
+        let v = value as f64;
+        Self { spec, from: v, speed: 0.0, target: v, start: 0.0, settled: true }
+    }
+
+    pub fn snap_and_animate(&mut self, from: f32, target: f32, spec: SpringSpec, now: f64, animate: bool) {
+        if !animate {
+            self.spec = spec;
+            self.from = target as f64;
+            self.speed = 0.0;
+            self.target = target as f64;
+            self.start = now;
+            self.settled = true;
+            return;
+        }
+        self.spec = spec;
+        self.from = from as f64;
+        self.speed = 0.0;
+        self.target = target as f64;
+        self.start = now;
+        self.settled = false;
+    }
+
+    pub fn set_target_with(&mut self, target: f32, spec: SpringSpec, now: f64, animate: bool) {
+        let tgt = target as f64;
+        if !animate {
+            self.spec = spec;
+            self.from = tgt;
+            self.speed = 0.0;
+            self.target = tgt;
+            self.start = now;
+            self.settled = true;
+            return;
+        }
+        if (tgt - self.target).abs() < 1e-6 && self.spec == spec {
+            return;
+        }
+        let (cur, vel) = self.eval_raw(now);
+        self.spec = spec;
+        self.from = cur;
+        self.speed = vel;
+        self.target = tgt;
+        self.start = now;
+        self.settled = false;
+    }
+
+    pub fn set_target(&mut self, target: f32, now: f64, animate: bool) {
+        self.set_target_with(target, self.spec, now, animate);
+    }
+
+    fn eval_raw(&self, now: f64) -> (f64, f64) {
+        if self.settled {
+            return (self.target, 0.0);
+        }
+        let t = (now - self.start).max(0.0);
+        self.spec.eval(self.from, self.speed, self.target, t)
+    }
+
+    pub fn sample(&mut self, now: f64) -> f32 {
+        if self.settled {
+            return self.target as f32;
+        }
+        let (x, v) = self.eval_raw(now);
+        if (x - self.target).abs() < REST_DISTANCE && v.abs() < REST_SPEED {
+            self.from = self.target;
+            self.speed = 0.0;
+            self.settled = true;
+            return self.target as f32;
+        }
+        x as f32
+    }
+
+    pub fn is_moving(&self) -> bool {
+        !self.settled
+    }
+
+    pub fn target(&self) -> f32 {
+        self.target as f32
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MotionPreset {
+    DynamicIsland,
+    Snappy,
+    Reduced,
+}
+
+impl MotionPreset {
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "snappy" => Self::Snappy,
+            "reduced" => Self::Reduced,
+            _ => Self::DynamicIsland,
+        }
+    }
+}
+
+/// All choreographed UI springs for HyperGit, evaluated off one monotonic clock.
+pub struct IslandRig {
+    epoch: Instant,
+    /// Magnetic hover anticipation on the collapsed edge pill / floating orb (0.0 -> 1.0).
+    pub pill_pull: Motion,
+    /// Horizontal liquid bloom (leads slightly with authentic Apple Dynamic Island overshoot).
+    pub width: Motion,
+    /// Vertical liquid stretch (trails width slightly for organic capsule morph).
+    pub height: Motion,
+    /// Inner content opacity & glide (gated on capsule bloom; dissolves swiftly on collapse).
+    pub content: Motion,
+    /// Sliding segmented tab highlight (0.0, 1.0, 2.0, 3.0).
+    pub tab_index: Motion,
+    /// Smooth tab pane crossfade + directional micro-slide (0.0 -> 1.0).
+    pub tab_fade: Motion,
+    pub tab_dir: f32,
+    /// Diff viewer slide-over drawer (0.0 -> 1.0).
+    pub diff_drawer: Motion,
+    /// Active popover (repo/branch switcher) bloom (0.0 -> 1.0).
+    pub popover: Motion,
+    /// Rich notification banner float-in (0.0 -> 1.0 with Apple bounce).
+    pub toast: Motion,
+    /// Celebratory particle burst & halo ring progression (0.0 -> 1.0).
+    pub celebrate: Motion,
+    /// Collapsed pill/orb emerald halo flash after commit/push (1.0 -> 0.0).
+    pub pill_flash: Motion,
+    /// Floating orb hover/drag scale feel (0.0 -> 1.0).
+    pub orb_hover: Motion,
+}
+
+impl IslandRig {
+    pub fn new(start_expanded: bool, start_tab_idx: f32) -> Self {
+        let v = if start_expanded { 1.0 } else { 0.0 };
+        Self {
+            epoch: Instant::now(),
+            pill_pull: Motion::at(SpringSpec::new(36.0, 0.78), 0.0),
+            width: Motion::at(SpringSpec::new(25.0, 0.74), v),
+            height: Motion::at(SpringSpec::new(19.5, 0.82), v),
+            content: Motion::at(SpringSpec::critical(26.0), v),
+            tab_index: Motion::at(SpringSpec::new(34.0, 0.80), start_tab_idx),
+            tab_fade: Motion::at(SpringSpec::new(36.0, 0.94), 1.0),
+            tab_dir: 1.0,
+            diff_drawer: Motion::at(SpringSpec::new(30.0, 0.88), 0.0),
+            popover: Motion::at(SpringSpec::new(36.0, 0.80), 0.0),
+            toast: Motion::at(SpringSpec::new(26.0, 0.68), 0.0),
+            celebrate: Motion::at(SpringSpec::new(9.5, 0.78), 1.0),
+            pill_flash: Motion::at(SpringSpec::critical(5.5), 0.0),
+            orb_hover: Motion::at(SpringSpec::new(34.0, 0.74), 0.0),
+        }
+    }
+
+    pub fn now(&self) -> f64 {
+        self.epoch.elapsed().as_secs_f64()
+    }
+
+    pub fn set_expanded(&mut self, expand: bool, preset: MotionPreset) {
+        let now = self.now();
+        let animate = preset != MotionPreset::Reduced;
+        match (expand, preset) {
+            (true, MotionPreset::DynamicIsland) => {
+                self.width.set_target_with(1.0, SpringSpec::new(25.0, 0.74), now, true);
+                self.height.set_target_with(1.0, SpringSpec::new(19.5, 0.82), now, true);
+                self.content.set_target_with(1.0, SpringSpec::critical(24.0), now, true);
+                self.pill_pull.set_target(0.0, now, true);
+            }
+            (false, MotionPreset::DynamicIsland) => {
+                self.content.set_target_with(0.0, SpringSpec::critical(64.0), now, true);
+                self.height.set_target_with(0.0, SpringSpec::new(25.0, 0.88), now, true);
+                self.width.set_target_with(0.0, SpringSpec::new(29.0, 0.86), now, true);
+            }
+            (true, MotionPreset::Snappy) => {
+                self.width.set_target_with(1.0, SpringSpec::new(36.0, 0.92), now, true);
+                self.height.set_target_with(1.0, SpringSpec::new(32.0, 0.95), now, true);
+                self.content.set_target_with(1.0, SpringSpec::critical(38.0), now, true);
+                self.pill_pull.set_target(0.0, now, true);
+            }
+            (false, MotionPreset::Snappy) => {
+                self.content.set_target_with(0.0, SpringSpec::critical(72.0), now, true);
+                self.height.set_target_with(0.0, SpringSpec::critical(38.0), now, true);
+                self.width.set_target_with(0.0, SpringSpec::critical(42.0), now, true);
+            }
+            (target, MotionPreset::Reduced) => {
+                let v = if target { 1.0 } else { 0.0 };
+                self.width.set_target(v, now, animate);
+                self.height.set_target(v, now, animate);
+                self.content.set_target(v, now, animate);
+                self.pill_pull.set_target(0.0, now, false);
+            }
+        }
+    }
+
+    pub fn set_pill_pull(&mut self, amount: f32, preset: MotionPreset) {
+        let now = self.now();
+        self.pill_pull.set_target(amount.clamp(0.0, 1.0), now, preset != MotionPreset::Reduced);
+    }
+
+    pub fn set_orb_hover(&mut self, amount: f32, preset: MotionPreset) {
+        let now = self.now();
+        self.orb_hover.set_target(amount.clamp(0.0, 1.0), now, preset != MotionPreset::Reduced);
+    }
+
+    pub fn set_tab(&mut self, index: usize, preset: MotionPreset) {
+        let now = self.now();
+        let animate = preset != MotionPreset::Reduced;
+        let prev = self.tab_index.target();
+        let next = index as f32;
+        if (next - prev).abs() > 0.01 {
+            self.tab_dir = if next > prev { 1.0 } else { -1.0 };
+            self.tab_index.set_target(next, now, animate);
+            self.tab_fade.snap_and_animate(0.0, 1.0, SpringSpec::new(36.0, 0.94), now, animate);
+        }
+    }
+
+    pub fn set_diff_open(&mut self, open: bool, preset: MotionPreset) {
+        let now = self.now();
+        self.diff_drawer.set_target(if open { 1.0 } else { 0.0 }, now, preset != MotionPreset::Reduced);
+    }
+
+    pub fn set_popover_open(&mut self, open: bool, preset: MotionPreset) {
+        let now = self.now();
+        self.popover.set_target(if open { 1.0 } else { 0.0 }, now, preset != MotionPreset::Reduced);
+    }
+
+    pub fn set_toast_visible(&mut self, visible: bool, preset: MotionPreset) {
+        let now = self.now();
+        let animate = preset != MotionPreset::Reduced;
+        if visible {
+            self.toast.set_target_with(1.0, SpringSpec::new(26.0, 0.68), now, animate);
+        } else {
+            self.toast.set_target_with(0.0, SpringSpec::critical(44.0), now, animate);
+        }
+    }
+
+    pub fn trigger_celebration(&mut self, preset: MotionPreset) {
+        let now = self.now();
+        let animate = preset != MotionPreset::Reduced;
+        self.celebrate.snap_and_animate(0.0, 1.0, SpringSpec::new(5.8, 0.88), now, animate);
+        self.pill_flash.snap_and_animate(1.0, 0.0, SpringSpec::critical(4.6), now, animate);
+    }
+
+    pub fn any_moving(&self) -> bool {
+        self.pill_pull.is_moving()
+            || self.width.is_moving()
+            || self.height.is_moving()
+            || self.content.is_moving()
+            || self.tab_index.is_moving()
+            || self.tab_fade.is_moving()
+            || self.diff_drawer.is_moving()
+            || self.popover.is_moving()
+            || self.toast.is_moving()
+            || self.celebrate.is_moving()
+            || self.pill_flash.is_moving()
+            || self.orb_hover.is_moving()
+    }
+
+    pub fn island_moving(&self) -> bool {
+        self.width.is_moving() || self.height.is_moving() || self.content.is_moving()
+    }
+}

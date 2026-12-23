@@ -1,0 +1,398 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use futures::StreamExt as _;
+use futures::channel::mpsc;
+use gpui_kit::*;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+mod auth;
+mod config;
+mod git;
+mod spring;
+mod theme;
+mod tracker;
+mod view;
+mod win;
+
+use config::DockMode;
+
+const PANEL_LOGICAL_W: f32 = 452.0;
+const PANEL_LOGICAL_H: f32 = 810.0;
+const SNAP_THRESHOLD_PX: i32 = 54;
+
+#[derive(Clone, Debug)]
+pub enum HostCmd {
+    Toggle,
+    Expand(bool),
+}
+
+fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        if let Some(dir) = dirs::config_dir() {
+            let p = dir.join("hypergit").join("crash.log");
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let bt = std::backtrace::Backtrace::force_capture();
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+                let _ = writeln!(f, "=== HyperGit panic ===\n{info}\n{bt}\n");
+            }
+        }
+    }));
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let start_expanded = args.iter().any(|a| a == "--show" || a == "--accounts");
+    let start_accounts = args.iter().any(|a| a == "--accounts");
+    let initial_path = args
+        .windows(2)
+        .find(|w| w[0] == "--path")
+        .map(|w| w[1].clone())
+        .unwrap_or_default();
+
+    let _instance = win::platform::SingleInstance::acquire("Local\\HyperGit_Native_GPUI");
+    if !_instance.is_first {
+        return;
+    }
+
+    let initial_cfg = config::load();
+    let initial_dock = initial_cfg.dock();
+    let initial_frac = initial_cfg.dock_pos_frac;
+    let initial_fx = initial_cfg.float_x;
+    let initial_fy = initial_cfg.float_y;
+
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded::<HostCmd>();
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let hk_tx = cmd_tx.clone();
+    win::platform::spawn_hotkey(stop.clone(), move || {
+        let _ = hk_tx.unbounded_send(HostCmd::Toggle);
+    });
+
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            view::bind_keys(cx);
+
+            let bounds = if let Some(d) = cx.displays().first() {
+                let b = d.bounds();
+                let w = px(PANEL_LOGICAL_W);
+                let h = px(PANEL_LOGICAL_H.min(f32::from(b.size.height) - 40.0));
+                let x = match initial_dock {
+                    DockMode::Left => b.origin.x,
+                    DockMode::Top | DockMode::Float => b.origin.x + (b.size.width - w) * 0.5,
+                    DockMode::Right => b.origin.x + b.size.width - w,
+                };
+                let y = match initial_dock {
+                    DockMode::Top => b.origin.y,
+                    _ => b.origin.y + (b.size.height - h) * 0.5,
+                };
+                Bounds::new(point(x, y), size(w, h))
+            } else {
+                Bounds::new(point(px(1200.0), px(100.0)), size(px(PANEL_LOGICAL_W), px(PANEL_LOGICAL_H)))
+            };
+
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                kind: WindowKind::PopUp,
+                window_background: WindowBackgroundAppearance::Transparent,
+                titlebar: None,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                focus: start_expanded,
+                show: true,
+                // Disable GPUI's default 30 FPS inactive-window throttle so hover animations run at 240 Hz!
+                inactive_frame_interval: None,
+                low_power_frame_interval: None,
+                thermal_frame_interval: None,
+                app_id: Some("HyperGit".into()),
+                ..Default::default()
+            };
+
+            let view_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<view::HyperGitView>>>> =
+                std::rc::Rc::new(std::cell::RefCell::new(None));
+            let view_slot_open = view_slot.clone();
+
+            let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+                let hwnd_raw = window
+                    .window_handle()
+                    .ok()
+                    .and_then(|h| match h.as_raw() {
+                        RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                let scale = window.scale_factor();
+                window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+                win::platform::init_island_async(hwnd_raw, initial_dock, initial_frac, initial_fx, initial_fy);
+                let ent = cx.new(|cx| {
+                    view::HyperGitView::new(
+                        hwnd_raw,
+                        scale,
+                        initial_path.clone(),
+                        start_expanded,
+                        start_accounts,
+                        window,
+                        cx,
+                    )
+                });
+                *view_slot_open.borrow_mut() = Some(ent.clone());
+                ent
+            });
+
+            let stop_bg = stop.clone();
+            cx.spawn(async move |cx| {
+                let (window, _) = opening.await.expect("open HyperGit overlay window");
+                let Some(view_ent) = view_slot.borrow().clone() else {
+                    return;
+                };
+
+                // Apply initial dock placement & tight clip region once the window has settled
+                cx.background_executor().timer(Duration::from_millis(95)).await;
+                let _ = window.update(cx, |_, window, cx| {
+                    view_ent.update(cx, |v, cx| {
+                        v.sync_dock_geometry(window.scale_factor(), !v.expanded, cx);
+                    });
+                });
+
+                // Drain global hotkey commands cleanly
+                let view_hk = view_ent.clone();
+                let win_hk = window.clone();
+                cx.spawn(async move |cx| {
+                    while let Some(cmd) = cmd_rx.next().await {
+                        let _ = win_hk.update(cx, |_, window, cx| {
+                            view_hk.update(cx, |v, cx| match cmd {
+                                HostCmd::Toggle => v.toggle_expanded(window, cx),
+                                HostCmd::Expand(e) => v.set_expanded(e, e, window, cx),
+                            });
+                        });
+                    }
+                })
+                .detach();
+
+                // 125 Hz (8ms) loop: drag-and-drop with magnetic edge snapping + hover pull + auto-collapse
+                let mut enter_since: Option<Instant> = None;
+                let mut leave_since: Option<Instant> = None;
+                let mut last_pull: f32 = 0.0;
+                let mut last_orb_hov: f32 = 0.0;
+                let mut last_drag_pt: (i32, i32) = (i32::MIN, i32::MIN);
+
+                loop {
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let view_poll = view_ent.clone();
+                    let _ = window.update(cx, |_, window, cx| {
+                        view_poll.update(cx, |v, cx| {
+                            v.flush_pending(window, cx);
+                            let (cx_px, cy_px) = win::platform::cursor_pos();
+                            let (l, t, r, b) = win::platform::window_rect(v.hwnd);
+                            let win_w = r - l;
+                            let win_h = b - t;
+                            if win_w <= 0 || win_h <= 0 {
+                                return;
+                            }
+                            let now = Instant::now();
+                            let scale = window.scale_factor();
+                            let lmb = win::platform::is_left_mouse_down();
+
+                            // ---- 1. Handle armed drag (distinguishes click vs drag with 6px threshold) ----
+                            if let Some((sx, sy)) = v.drag_armed {
+                                if !lmb {
+                                    v.drag_armed = None;
+                                } else {
+                                    let dist2 = (cx_px - sx).pow(2) + (cy_px - sy).pow(2);
+                                    if dist2 >= 36 {
+                                        v.drag_armed = None;
+                                        v.begin_drag(cx);
+                                        last_drag_pt = (i32::MIN, i32::MIN);
+                                        enter_since = None;
+                                        leave_since = None;
+                                    }
+                                }
+                            }
+
+                            // ---- 2. Active drag-and-drop with live magnetic edge snapping ----
+                            if v.dragging {
+                                if lmb {
+                                    let wa = win::platform::work_area_for_point(cx_px, cy_px);
+                                    let snap = if (cx_px - wa.0).abs() <= SNAP_THRESHOLD_PX {
+                                        Some(DockMode::Left)
+                                    } else if (wa.2 - cx_px).abs() <= SNAP_THRESHOLD_PX {
+                                        Some(DockMode::Right)
+                                    } else if (cy_px - wa.1).abs() <= SNAP_THRESHOLD_PX {
+                                        Some(DockMode::Top)
+                                    } else {
+                                        None
+                                    };
+                                    if v.snap_hint != snap {
+                                        v.snap_hint = snap;
+                                        cx.notify();
+                                    }
+                                    if (cx_px - last_drag_pt.0).abs() >= 1 || (cy_px - last_drag_pt.1).abs() >= 1 {
+                                        last_drag_pt = (cx_px, cy_px);
+                                        win::platform::move_window_async(v.hwnd, cx_px - win_w / 2, cy_px - win_h / 2);
+                                    }
+                                } else {
+                                    // Drop! Snap to hovered edge or float as a mini circle right here
+                                    let wa = win::platform::work_area_for_point(cx_px, cy_px);
+                                    let target = v.snap_hint.unwrap_or(DockMode::Float);
+                                    let frac = match target {
+                                        DockMode::Left | DockMode::Right => {
+                                            ((cy_px - wa.1) as f32 / (wa.3 - wa.1).max(1) as f32).clamp(0.06, 0.94)
+                                        }
+                                        DockMode::Top => {
+                                            ((cx_px - wa.0) as f32 / (wa.2 - wa.0).max(1) as f32).clamp(0.08, 0.92)
+                                        }
+                                        DockMode::Float => v.cfg.dock_pos_frac,
+                                    };
+                                    v.finish_drag(target, frac, cx_px, cy_px, wa, scale, cx);
+                                    last_drag_pt = (i32::MIN, i32::MIN);
+                                }
+                                return;
+                            }
+
+                            // Don't trigger hover expand while mouse button is held down
+                            if lmb {
+                                enter_since = None;
+                                return;
+                            }
+
+                            let dock = v.cfg.dock();
+
+                            // ---- 3. Collapsed hover anticipation & edge auto-expand ----
+                            if !v.expanded {
+                                leave_since = None;
+                                let orb_screen_x = l as f32 + v.orb_cx * scale;
+                                let orb_screen_y = t as f32 + v.orb_cy * scale;
+
+                                match dock {
+                                    DockMode::Right => {
+                                        let pill_half = (((v.cfg.pill_height_px * 0.5) + 42.0) * scale) as f32;
+                                        let in_y = (cy_px as f32 - orb_screen_y).abs() <= pill_half;
+                                        let dist_edge = (r - cx_px) as f32 / scale;
+                                        let target_pull = if in_y && dist_edge >= -2.0 && dist_edge <= 56.0 {
+                                            ((56.0 - dist_edge.max(0.0)) / 38.0).clamp(0.0, 1.0)
+                                        } else {
+                                            0.0
+                                        };
+                                        if (target_pull - last_pull).abs() > 0.04 {
+                                            last_pull = target_pull;
+                                            v.set_pill_pull(target_pull, cx);
+                                        }
+                                        let trigger = in_y && dist_edge >= -4.0 && dist_edge <= (v.cfg.edge_hotzone_px + 6.0);
+                                        if trigger {
+                                            let start = *enter_since.get_or_insert(now);
+                                            if now.duration_since(start) >= Duration::from_millis(v.cfg.hover_dwell_ms) {
+                                                enter_since = None;
+                                                last_pull = 0.0;
+                                                v.set_expanded(true, false, window, cx);
+                                            }
+                                        } else {
+                                            enter_since = None;
+                                        }
+                                    }
+                                    DockMode::Left => {
+                                        let pill_half = (((v.cfg.pill_height_px * 0.5) + 42.0) * scale) as f32;
+                                        let in_y = (cy_px as f32 - orb_screen_y).abs() <= pill_half;
+                                        let dist_edge = (cx_px - l) as f32 / scale;
+                                        let target_pull = if in_y && dist_edge >= -2.0 && dist_edge <= 56.0 {
+                                            ((56.0 - dist_edge.max(0.0)) / 38.0).clamp(0.0, 1.0)
+                                        } else {
+                                            0.0
+                                        };
+                                        if (target_pull - last_pull).abs() > 0.04 {
+                                            last_pull = target_pull;
+                                            v.set_pill_pull(target_pull, cx);
+                                        }
+                                        let trigger = in_y && dist_edge >= -4.0 && dist_edge <= (v.cfg.edge_hotzone_px + 6.0);
+                                        if trigger {
+                                            let start = *enter_since.get_or_insert(now);
+                                            if now.duration_since(start) >= Duration::from_millis(v.cfg.hover_dwell_ms) {
+                                                enter_since = None;
+                                                last_pull = 0.0;
+                                                v.set_expanded(true, false, window, cx);
+                                            }
+                                        } else {
+                                            enter_since = None;
+                                        }
+                                    }
+                                    DockMode::Top => {
+                                        let pill_half = 112.0 * scale;
+                                        let in_x = (cx_px as f32 - orb_screen_x).abs() <= pill_half;
+                                        let dist_edge = (cy_px - t) as f32 / scale;
+                                        let target_pull = if in_x && dist_edge >= -2.0 && dist_edge <= 60.0 {
+                                            ((60.0 - dist_edge.max(0.0)) / 42.0).clamp(0.0, 1.0)
+                                        } else {
+                                            0.0
+                                        };
+                                        if (target_pull - last_pull).abs() > 0.04 {
+                                            last_pull = target_pull;
+                                            v.set_pill_pull(target_pull, cx);
+                                        }
+                                        let trigger = in_x && dist_edge >= -4.0 && dist_edge <= (v.cfg.edge_hotzone_px + 12.0);
+                                        if trigger {
+                                            let start = *enter_since.get_or_insert(now);
+                                            if now.duration_since(start) >= Duration::from_millis(v.cfg.hover_dwell_ms) {
+                                                enter_since = None;
+                                                last_pull = 0.0;
+                                                v.set_expanded(true, false, window, cx);
+                                            }
+                                        } else {
+                                            enter_since = None;
+                                        }
+                                    }
+                                    DockMode::Float => {
+                                        // On the floating mini circle: smooth hover glow & scale (click expands, drag moves!)
+                                        let dx = (cx_px as f32 - orb_screen_x) / scale;
+                                        let dy = (cy_px as f32 - orb_screen_y) / scale;
+                                        let dist = (dx * dx + dy * dy).sqrt();
+                                        let target_hov = if dist <= 38.0 { 1.0 } else { 0.0 };
+                                        if (target_hov - last_orb_hov).abs() > 0.05 {
+                                            last_orb_hov = target_hov;
+                                            v.set_orb_hover(target_hov, cx);
+                                        }
+                                    }
+                                }
+                            } else {
+                                // ---- 4. Expanded auto-collapse when cursor leaves ----
+                                enter_since = None;
+                                if v.cfg.pinned_open || v.interaction_locked(window, cx) || now < v.grace_until {
+                                    leave_since = None;
+                                } else {
+                                    let pad = (18.0 * scale) as i32;
+                                    let inside = cx_px >= l - pad
+                                        && cx_px <= r + pad
+                                        && cy_px >= t - pad
+                                        && cy_px <= b + pad;
+                                    if inside {
+                                        leave_since = None;
+                                    } else {
+                                        let start = *leave_since.get_or_insert(now);
+                                        if now.duration_since(start) >= Duration::from_millis(v.cfg.collapse_delay_ms) {
+                                            leave_since = None;
+                                            v.set_expanded(false, false, window, cx);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    });
+                    cx.background_executor().timer(Duration::from_millis(8)).await;
+                }
+            })
+            .detach();
+
+            cx.on_window_closed(move |cx, _| {
+                stop.store(true, Ordering::Relaxed);
+                cx.quit();
+            })
+            .detach();
+        });
+}

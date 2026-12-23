@@ -1,0 +1,17 @@
+{
+  "id": "hypergit",
+  "name": "HyperGit",
+  "version": "0.5.0",
+  "license": "MIT",
+  "author": "AS82mr",
+  "repository": "https://github.com/AS82mr/HyperGit",
+  "description": "240Hz native GPUI Dynamic Island Source Control sidebar companion for RustyFiles — drag/snap anywhere (Right, Left, Top, or Floating Circle), full Git workflow, celebratory push animations, live RustyFiles theme syncing, and encrypted GitHub OAuth via Windows Credential Manager.",
+  "platform": ["windows-x64"],
+  "engine": "rf-gpui (DirectX 11)",
+  "launch": {
+    "executable": "hypergit.exe",
+    "args": ["--path", "{folder}", "--show"],
+    "context": ["git_repo", "folder"],
+    "theme_sync": "%APPDATA%\\rustyfiles\\settings.toml"
+  }
+}

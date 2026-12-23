@@ -1,0 +1,3562 @@
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::auth::{self, AuthStatus};
+use crate::config::{self, Config, DockMode};
+use crate::git::{self, BranchInfo, CommitInfo, FileItem, FileSection, OpResult, RepoStatus, StashInfo};
+use crate::spring::{IslandRig, MotionPreset};
+use crate::theme::{self, Palette, RfThemePreview};
+use crate::tracker::{RecentRepo, RustyFilesTracker};
+use crate::win::platform;
+
+actions!(hypergit, [CloseOverlay, QuickCommit, QuickCommitPush]);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("escape", CloseOverlay, Some("HyperGit")),
+        KeyBinding::new("ctrl-enter", QuickCommit, Some("HyperGit")),
+        KeyBinding::new("ctrl-shift-enter", QuickCommitPush, Some("HyperGit")),
+    ]);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+    Changes = 0,
+    History = 1,
+    Accounts = 2,
+    Settings = 3,
+}
+
+#[derive(Clone, Debug)]
+enum ChangeRow {
+    Header { title: &'static str, count: usize, section: FileSection },
+    File(FileItem),
+}
+
+#[derive(Clone, Debug)]
+struct DiffState {
+    path: String,
+    staged: bool,
+    lines: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToastKind {
+    Info,
+    Success,
+    Commit,
+    Push,
+    CleanTree,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+struct Toast {
+    kind: ToastKind,
+    title: String,
+    subtitle: String,
+    auth_error: bool,
+    started: Instant,
+    duration: Duration,
+    until: Instant,
+}
+
+#[derive(Clone, Debug)]
+enum ConfirmAction {
+    DiscardFile { path: String, untracked: bool },
+    DiscardAll,
+    UndoCommit,
+    LogoutAccount(String),
+    ArchivePlaintext,
+    DropStash(String),
+}
+
+fn vec_icon(name: IconName, sz: f32, color: Hsla) -> AnyElement {
+    svg()
+        .path(name.path())
+        .size(px(sz))
+        .flex_shrink_0()
+        .text_color(color)
+        .into_any_element()
+}
+
+pub struct HyperGitView {
+    pub hwnd: isize,
+    pub cfg: Config,
+    pub expanded: bool,
+    pub grace_until: Instant,
+    pub drag_armed: Option<(i32, i32)>,
+    pub dragging: bool,
+    pub snap_hint: Option<DockMode>,
+    pub orb_cx: f32,
+    pub orb_cy: f32,
+    suppress_click_until: Instant,
+
+    scale: f32,
+    palette: Palette,
+    applied_dark: bool,
+    available_rf_themes: Vec<RfThemePreview>,
+    tab: Tab,
+    rig: IslandRig,
+    clip_is_pill: bool,
+    anim_start: Option<Instant>,
+    anim_frames: u32,
+
+    active_dir: String,
+    repo_root: String,
+    git_status: Option<RepoStatus>,
+    flat_rows: Vec<ChangeRow>,
+    loading_repo: bool,
+    busy: bool,
+
+    recent_repos: Vec<RecentRepo>,
+    branches: Vec<BranchInfo>,
+    commits: Vec<CommitInfo>,
+    stashes: Vec<StashInfo>,
+    auth: AuthStatus,
+
+    repo_popover: bool,
+    branch_popover: bool,
+    diff: Option<DiffState>,
+    confirm: Option<(String, ConfirmAction)>,
+    toast: Option<Toast>,
+    amend: bool,
+    pending_clear_commit: bool,
+    pending_seed_identity: bool,
+    pending_theme_sync: bool,
+
+    commit_input: Entity<InputState>,
+    branch_input: Entity<InputState>,
+    stash_input: Entity<InputState>,
+    pat_user_input: Entity<InputState>,
+    pat_token_input: Entity<InputState>,
+    remote_input: Entity<InputState>,
+    id_name_input: Entity<InputState>,
+    id_email_input: Entity<InputState>,
+    focus_handle: FocusHandle,
+    _subs: Vec<Subscription>,
+}
+
+impl HyperGitView {
+    pub fn new(
+        hwnd: isize,
+        scale: f32,
+        initial_path: String,
+        start_expanded: bool,
+        start_accounts: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut cfg = config::load();
+        if !initial_path.is_empty() && Path::new(&initial_path).is_dir() {
+            let root = git::find_repo_root(&initial_path).unwrap_or(initial_path);
+            config::add_recent_repo(&mut cfg, &root);
+            cfg.locked_repo = root;
+            config::save(&cfg);
+        }
+
+        let palette = theme::load_palette(&cfg);
+        let available_rf_themes = theme::list_rustyfiles_themes(palette.dark);
+        Self::apply_kit_theme(palette.dark, Some(window), cx);
+
+        let commit_input = cx.new(|cx| InputState::new(window, cx).placeholder("Commit message (Ctrl+Enter)"));
+        let branch_input = cx.new(|cx| InputState::new(window, cx).placeholder("New branch name…"));
+        let stash_input = cx.new(|cx| InputState::new(window, cx).placeholder("Optional stash label…"));
+        let pat_user_input = cx.new(|cx| InputState::new(window, cx).placeholder("GitHub username"));
+        let pat_token_input = cx.new(|cx| InputState::new(window, cx).placeholder("ghp_… (encrypted vault)"));
+        let remote_input = cx.new(|cx| InputState::new(window, cx).placeholder("https://github.com/user/repo.git"));
+        let id_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("user.name"));
+        let id_email_input = cx.new(|cx| InputState::new(window, cx).placeholder("user.email"));
+
+        let subs = vec![cx.subscribe(&commit_input, |_this, _, _ev: &InputEvent, cx| {
+            cx.notify();
+        })];
+
+        let open_now = start_expanded || cfg.pinned_open;
+        let start_tab = if start_accounts { Tab::Accounts } else { Tab::Changes };
+        let initial_dir = cfg.locked_repo.clone();
+        let initial_root = if !initial_dir.is_empty() {
+            git::find_repo_root(&initial_dir).unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        let mut this = Self {
+            hwnd,
+            expanded: open_now,
+            grace_until: Instant::now() + if start_expanded { Duration::from_secs(3) } else { Duration::ZERO },
+            drag_armed: None,
+            dragging: false,
+            snap_hint: None,
+            orb_cx: 452.0,
+            orb_cy: 405.0,
+            suppress_click_until: Instant::now(),
+            scale,
+            applied_dark: palette.dark,
+            palette,
+            available_rf_themes,
+            tab: start_tab,
+            rig: IslandRig::new(open_now, start_tab as usize as f32),
+            clip_is_pill: !open_now,
+            anim_start: None,
+            anim_frames: 0,
+            cfg,
+            active_dir: initial_dir,
+            repo_root: initial_root,
+            git_status: None,
+            flat_rows: Vec::new(),
+            loading_repo: true,
+            busy: false,
+            recent_repos: Vec::new(),
+            branches: Vec::new(),
+            commits: Vec::new(),
+            stashes: Vec::new(),
+            auth: AuthStatus::default(),
+            repo_popover: false,
+            branch_popover: false,
+            diff: None,
+            confirm: None,
+            toast: None,
+            amend: false,
+            pending_clear_commit: false,
+            pending_seed_identity: false,
+            pending_theme_sync: false,
+            commit_input,
+            branch_input,
+            stash_input,
+            pat_user_input,
+            pat_token_input,
+            remote_input,
+            id_name_input,
+            id_email_input,
+            focus_handle: cx.focus_handle(),
+            _subs: subs,
+        };
+
+        if !this.repo_root.is_empty() {
+            this.trigger_status_refresh(cx);
+        }
+        this.spawn_refresh_loop(cx);
+        this.trigger_auth_refresh(cx);
+        this
+    }
+
+    fn apply_kit_theme(dark: bool, window: Option<&mut Window>, cx: &mut App) {
+        Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, window, cx);
+        let th = Theme::global_mut(cx);
+        th.tokens.background = Hsla::from(rgba(0)).into();
+        th.window_border = Hsla::from(rgba(0));
+    }
+
+    fn motion_preset(&self) -> MotionPreset {
+        MotionPreset::from_str(&self.cfg.motion_preset)
+    }
+
+    fn rebuild_flat_rows(&mut self) {
+        self.flat_rows.clear();
+        let Some(ref st) = self.git_status else {
+            return;
+        };
+        let mut push_sec = |title: &'static str, items: &[FileItem], sec: FileSection| {
+            if items.is_empty() {
+                return;
+            }
+            self.flat_rows.push(ChangeRow::Header { title, count: items.len(), section: sec });
+            for it in items {
+                self.flat_rows.push(ChangeRow::File(it.clone()));
+            }
+        };
+        push_sec("MERGE CONFLICTS", &st.conflicted, FileSection::Conflicted);
+        push_sec("STAGED CHANGES", &st.staged, FileSection::Staged);
+        push_sec("CHANGES", &st.unstaged, FileSection::Unstaged);
+        if self.cfg.show_untracked {
+            push_sec("UNTRACKED", &st.untracked, FileSection::Untracked);
+        }
+    }
+
+    pub fn flush_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.scale = window.scale_factor();
+        if self.pending_clear_commit {
+            self.pending_clear_commit = false;
+            self.commit_input.update(cx, |inp, cx| inp.set_value("", window, cx));
+        }
+        if self.pending_seed_identity {
+            self.pending_seed_identity = false;
+            if self.id_name_input.read(cx).value().is_empty() && !self.auth.user_name.is_empty() {
+                let n = self.auth.user_name.clone();
+                self.id_name_input.update(cx, |inp, cx| inp.set_value(n, window, cx));
+            }
+            if self.id_email_input.read(cx).value().is_empty() && !self.auth.user_email.is_empty() {
+                let e = self.auth.user_email.clone();
+                self.id_email_input.update(cx, |inp, cx| inp.set_value(e, window, cx));
+            }
+        }
+        if self.pending_theme_sync {
+            self.pending_theme_sync = false;
+            if self.palette.dark != self.applied_dark {
+                self.applied_dark = self.palette.dark;
+                Self::apply_kit_theme(self.palette.dark, Some(window), cx);
+            }
+            cx.notify();
+        }
+        if let Some(ref t) = self.toast {
+            if Instant::now() >= t.until {
+                self.rig.set_toast_visible(false, self.motion_preset());
+                if !self.rig.toast.is_moving() {
+                    self.toast = None;
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn interaction_locked(&self, window: &Window, cx: &App) -> bool {
+        let any_input_focused = self.commit_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.branch_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.stash_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.pat_user_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.pat_token_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.remote_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.id_name_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.id_email_input.read(cx).focus_handle(cx).is_focused(window);
+        any_input_focused
+            || self.repo_popover
+            || self.branch_popover
+            || self.diff.is_some()
+            || self.confirm.is_some()
+            || self.busy
+    }
+
+    pub fn set_pill_pull(&mut self, amount: f32, cx: &mut Context<Self>) {
+        self.rig.set_pill_pull(amount, self.motion_preset());
+        cx.notify();
+    }
+
+    pub fn set_orb_hover(&mut self, amount: f32, cx: &mut Context<Self>) {
+        self.rig.set_orb_hover(amount, self.motion_preset());
+        cx.notify();
+    }
+
+    pub fn sync_dock_geometry(&mut self, scale: f32, apply_clip: bool, cx: &mut Context<Self>) {
+        self.scale = scale.max(0.5);
+        let (wl, wt, wr, wb) = platform::window_rect(self.hwnd);
+        let win_w = (wr - wl).max(300);
+        let win_h = (wb - wt).max(400);
+        let wa = if self.cfg.dock() == DockMode::Float && self.cfg.float_x > -90000 && self.cfg.float_y > -90000 {
+            platform::work_area_for_point(self.cfg.float_x, self.cfg.float_y)
+        } else {
+            platform::primary_work_area()
+        };
+        let (wx, wy, ocx, ocy) = platform::compute_dock_layout(
+            self.cfg.dock(),
+            self.cfg.dock_pos_frac,
+            self.cfg.float_x,
+            self.cfg.float_y,
+            wa,
+            win_w,
+            win_h,
+            self.scale,
+        );
+        self.orb_cx = ocx;
+        self.orb_cy = ocy;
+        platform::move_window_async(self.hwnd, wx, wy);
+        if apply_clip {
+            self.clip_is_pill = true;
+            platform::set_island_clip_async(
+                self.hwnd,
+                self.cfg.dock(),
+                false,
+                self.orb_cx,
+                self.orb_cy,
+                self.cfg.pill_height_px,
+                self.scale,
+            );
+        }
+        cx.notify();
+    }
+
+    pub fn begin_drag(&mut self, cx: &mut Context<Self>) {
+        self.dragging = true;
+        self.snap_hint = None;
+        self.expanded = false;
+        self.repo_popover = false;
+        self.branch_popover = false;
+        let preset = self.motion_preset();
+        self.rig.set_expanded(false, MotionPreset::Reduced);
+        self.rig.set_popover_open(false, MotionPreset::Reduced);
+        self.rig.set_orb_hover(1.0, preset);
+        self.clip_is_pill = true;
+        platform::set_island_clip_async(
+            self.hwnd,
+            DockMode::Float,
+            true,
+            self.orb_cx,
+            self.orb_cy,
+            self.cfg.pill_height_px,
+            self.scale,
+        );
+        cx.notify();
+    }
+
+    pub fn finish_drag(
+        &mut self,
+        target: DockMode,
+        frac: f32,
+        cx_px: i32,
+        cy_px: i32,
+        wa: (i32, i32, i32, i32),
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.dragging = false;
+        self.snap_hint = None;
+        self.suppress_click_until = Instant::now() + Duration::from_millis(240);
+        self.cfg.dock_mode = target.as_str().into();
+        if target == DockMode::Float {
+            self.cfg.float_x = cx_px;
+            self.cfg.float_y = cy_px;
+        } else {
+            self.cfg.dock_pos_frac = frac;
+        }
+        config::save(&self.cfg);
+        self.rig.set_orb_hover(0.0, self.motion_preset());
+
+        let (wl, wt, wr, wb) = platform::window_rect(self.hwnd);
+        let win_w = (wr - wl).max(300);
+        let win_h = (wb - wt).max(400);
+        let (wx, wy, ocx, ocy) = platform::compute_dock_layout(
+            target,
+            self.cfg.dock_pos_frac,
+            self.cfg.float_x,
+            self.cfg.float_y,
+            wa,
+            win_w,
+            win_h,
+            scale,
+        );
+        self.orb_cx = ocx;
+        self.orb_cy = ocy;
+        self.clip_is_pill = true;
+        platform::move_window_async(self.hwnd, wx, wy);
+        platform::set_island_clip_async(self.hwnd, target, false, ocx, ocy, self.cfg.pill_height_px, scale);
+        cx.notify();
+    }
+
+    fn set_dock_mode(&mut self, mode: DockMode, cx: &mut Context<Self>) {
+        self.cfg.dock_mode = mode.as_str().into();
+        if mode != DockMode::Float {
+            self.cfg.dock_pos_frac = 0.5;
+        } else if self.cfg.float_x < -90000 {
+            let wa = platform::primary_work_area();
+            self.cfg.float_x = (wa.0 + wa.2) / 2;
+            self.cfg.float_y = (wa.1 + wa.3) / 2;
+        }
+        config::save(&self.cfg);
+        self.sync_dock_geometry(self.scale, !self.expanded, cx);
+        let label = match mode {
+            DockMode::Right => "Docked to right edge",
+            DockMode::Left => "Docked to left edge",
+            DockMode::Top => "Docked to top Dynamic Island",
+            DockMode::Float => "Floating circle mode",
+        };
+        self.notify_toast(ToastKind::Info, label, "Drag the pill anytime to reposition.", false, cx);
+    }
+
+    pub fn toggle_expanded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.expanded;
+        self.set_expanded(next, next, window, cx);
+    }
+
+    pub fn set_expanded(&mut self, expand: bool, focus_commit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.expanded == expand && !focus_commit {
+            return;
+        }
+        self.expanded = expand;
+        let preset = self.motion_preset();
+        self.anim_start = Some(Instant::now());
+        self.anim_frames = 0;
+
+        if expand {
+            self.grace_until = Instant::now() + Duration::from_millis(if focus_commit { 2500 } else { 420 });
+            if self.clip_is_pill {
+                self.clip_is_pill = false;
+                platform::clear_clip_async(self.hwnd, focus_commit);
+            } else if focus_commit {
+                platform::clear_clip_async(self.hwnd, true);
+            }
+            self.rig.set_expanded(true, preset);
+            if focus_commit && self.tab == Tab::Changes && self.git_status.is_some() {
+                self.commit_input.update(cx, |inp, cx| inp.focus(window, cx));
+            }
+            if self.tab == Tab::History {
+                self.trigger_history_refresh(cx);
+            } else if self.tab == Tab::Accounts {
+                self.trigger_auth_refresh(cx);
+            }
+        } else {
+            self.repo_popover = false;
+            self.branch_popover = false;
+            self.rig.set_popover_open(false, preset);
+            self.rig.set_expanded(false, preset);
+        }
+        cx.notify();
+    }
+
+    fn switch_tab(&mut self, tb: Tab, cx: &mut Context<Self>) {
+        self.tab = tb;
+        self.repo_popover = false;
+        self.branch_popover = false;
+        let preset = self.motion_preset();
+        self.rig.set_popover_open(false, preset);
+        self.rig.set_tab(tb as usize, preset);
+        if tb == Tab::History {
+            self.trigger_history_refresh(cx);
+        } else if tb == Tab::Accounts {
+            self.trigger_auth_refresh(cx);
+        } else if tb == Tab::Settings {
+            self.available_rf_themes = theme::list_rustyfiles_themes(self.palette.dark);
+        }
+        cx.notify();
+    }
+
+    fn reload_theme_now(&mut self, cx: &mut Context<Self>) {
+        let next = theme::load_palette(&self.cfg);
+        self.available_rf_themes = theme::list_rustyfiles_themes(next.dark);
+        if next != self.palette {
+            self.palette = next;
+            self.pending_theme_sync = true;
+        }
+        cx.notify();
+    }
+
+    fn notify_toast(
+        &mut self,
+        kind: ToastKind,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        auth_error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        let secs = match kind {
+            ToastKind::Error => 6.0,
+            ToastKind::Push | ToastKind::CleanTree => 4.2,
+            ToastKind::Commit => 3.6,
+            ToastKind::Success | ToastKind::Info => 3.0,
+        };
+        let duration = Duration::from_secs_f32(secs);
+        self.toast = Some(Toast {
+            kind,
+            title: title.into(),
+            subtitle: subtitle.into(),
+            auth_error,
+            started: now,
+            duration,
+            until: now + duration,
+        });
+        let preset = self.motion_preset();
+        self.rig.set_toast_visible(true, preset);
+        if matches!(kind, ToastKind::Push | ToastKind::CleanTree | ToastKind::Commit) {
+            self.rig.trigger_celebration(preset);
+        }
+        cx.notify();
+    }
+
+    fn toast(&mut self, msg: impl Into<String>, ok: bool, auth_error: bool, cx: &mut Context<Self>) {
+        let kind = if ok { ToastKind::Success } else { ToastKind::Error };
+        self.notify_toast(kind, msg, "", auth_error, cx);
+    }
+
+    fn apply_op_toast(&mut self, res: OpResult, cx: &mut Context<Self>) {
+        if res.ok && res.message.to_ascii_lowercase().contains("pushed") {
+            let br = self.git_status.as_ref().map(|s| s.branch.as_str()).unwrap_or("origin");
+            self.notify_toast(ToastKind::Push, format!("Shipped to {br}!"), "All commits are live on remote.", false, cx);
+        } else {
+            self.toast(res.message, res.ok, res.auth_error, cx);
+        }
+    }
+
+    fn spawn_refresh_loop(&mut self, cx: &mut Context<Self>) {
+        let tracker = Arc::new(Mutex::new(RustyFilesTracker::new()));
+
+        // Independent low-frequency recent-repos scanner so it NEVER slows down active status!
+        let tr_recents = tracker.clone();
+        cx.spawn(async move |this, cx| loop {
+            let saved = match this.update(cx, |v, _| v.cfg.recent_repos.clone()) {
+                Ok(s) => s,
+                Err(_) => break,
+            };
+            let tr = tr_recents.clone();
+            let recents = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut guard = tr.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.recent_git_repos(&saved, 14)
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.recent_repos = recents;
+                cx.notify();
+            });
+            cx.background_executor().timer(Duration::from_secs(25)).await;
+        })
+        .detach();
+
+        // Fast active-folder + git-status + live RustyFiles theme sync loop
+        cx.spawn(async move |this, cx| {
+            let mut last_theme = Instant::now() - Duration::from_secs(10);
+            loop {
+                let (cfg_snap, prev_root) = match this.update(cx, |v, _| (v.cfg.clone(), v.repo_root.clone())) {
+                    Ok(x) => x,
+                    Err(_) => break,
+                };
+                let poll_sec = cfg_snap.auto_refresh_sec.max(1.2);
+                let tr = tracker.clone();
+                let cfg_for_bg = cfg_snap.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let active_dir = if !cfg_for_bg.locked_repo.is_empty() && Path::new(&cfg_for_bg.locked_repo).is_dir() {
+                            Some(cfg_for_bg.locked_repo.clone())
+                        } else if cfg_for_bg.track_rustyfiles {
+                            let mut guard = tr.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.active_directory().0
+                        } else {
+                            None
+                        };
+                        let repo_root = active_dir.as_deref().and_then(git::find_repo_root).unwrap_or_default();
+                        let status = if !repo_root.is_empty() { git::get_status(&repo_root) } else { None };
+                        (active_dir.unwrap_or_default(), repo_root, status)
+                    })
+                    .await;
+
+                let theme_update = if last_theme.elapsed() >= Duration::from_secs(1) {
+                    last_theme = Instant::now();
+                    let pal = theme::load_palette(&cfg_snap);
+                    let list = theme::list_rustyfiles_themes(pal.dark);
+                    Some((pal, list))
+                } else {
+                    None
+                };
+
+                let _ = this.update(cx, |v, cx| {
+                    let (active_dir, repo_root, status) = result;
+                    let changed_repo = repo_root != prev_root;
+                    v.active_dir = active_dir;
+                    v.repo_root = repo_root;
+                    v.git_status = status;
+                    v.rebuild_flat_rows();
+                    v.loading_repo = false;
+                    if let Some((pal, themes)) = theme_update {
+                        v.available_rf_themes = themes;
+                        if pal != v.palette {
+                            v.palette = pal;
+                            v.pending_theme_sync = true;
+                        }
+                    }
+                    if changed_repo && v.tab == Tab::History {
+                        v.trigger_history_refresh(cx);
+                    }
+                    cx.notify();
+                });
+
+                cx.background_executor().timer(Duration::from_secs_f32(poll_sec)).await;
+            }
+        })
+        .detach();
+    }
+
+    fn trigger_status_refresh(&mut self, cx: &mut Context<Self>) {
+        let root = self.repo_root.clone();
+        if root.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let st = cx.background_executor().spawn(async move { git::get_status(&root) }).await;
+            let _ = this.update(cx, |v, cx| {
+                v.git_status = st;
+                v.rebuild_flat_rows();
+                v.loading_repo = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_history_refresh(&mut self, cx: &mut Context<Self>) {
+        let root = self.repo_root.clone();
+        if root.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let (commits, stashes) = cx
+                .background_executor()
+                .spawn(async move { (git::get_log(&root, 25), git::get_stashes(&root)) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.commits = commits;
+                v.stashes = stashes;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_auth_refresh(&mut self, cx: &mut Context<Self>) {
+        let root = self.repo_root.clone();
+        cx.spawn(async move |this, cx| {
+            let st = cx.background_executor().spawn(async move { auth::get_status(&root) }).await;
+            let _ = this.update(cx, |v, cx| {
+                v.auth = st;
+                v.pending_seed_identity = true;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_git_op(
+        &mut self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> OpResult + Send + 'static,
+        refresh_history: bool,
+        refresh_auth: bool,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx.background_executor().spawn(async move { work() }).await;
+            let _ = this.update(cx, |v, cx| {
+                v.busy = false;
+                v.apply_op_toast(res, cx);
+                v.trigger_status_refresh(cx);
+                if refresh_history {
+                    v.trigger_history_refresh(cx);
+                }
+                if refresh_auth {
+                    v.trigger_auth_refresh(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn do_commit(&mut self, and_push: bool, cx: &mut Context<Self>) {
+        let root = self.repo_root.clone();
+        if root.is_empty() {
+            return;
+        }
+        let msg = self.commit_input.read(cx).value().to_string();
+        let amend = self.amend;
+        let branch = self.git_status.as_ref().map(|s| s.branch.clone()).unwrap_or_default();
+        let staged_hint = self.git_status.as_ref().map(|s| {
+            if !s.staged.is_empty() { s.staged.len() } else { s.total_changes(true) }
+        }).unwrap_or(0);
+        let set_up = self.cfg.default_push_set_upstream;
+        if msg.trim().is_empty() && !amend {
+            self.notify_toast(ToastKind::Error, "Message needed", "Write a quick commit summary first.", false, cx);
+            return;
+        }
+        let summary_short: String = {
+            let trimmed = msg.trim();
+            if trimmed.chars().count() > 38 {
+                format!("{}…", trimmed.chars().take(37).collect::<String>())
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let include_untr = self.cfg.show_untracked;
+        self.busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (clear_msg, kind, title, subtitle, auth_err) = cx
+                .background_executor()
+                .spawn(async move {
+                    let c = git::commit(&root, &msg, amend);
+                    if !c.ok {
+                        return (false, ToastKind::Error, "Commit failed".to_string(), c.message, c.auth_error);
+                    }
+                    let files_label = if staged_hint == 1 { "1 file".to_string() } else { format!("{staged_hint} files") };
+                    let now_clean = git::get_status(&root).map(|s| s.total_changes(include_untr) == 0).unwrap_or(false);
+                    if and_push {
+                        let p = git::push(&root, &branch, set_up);
+                        if p.ok {
+                            let br = if branch.is_empty() { "remote".to_string() } else { branch };
+                            let sub = if now_clean {
+                                format!("Tree spotless · {files_label} live on {br}")
+                            } else {
+                                format!("{files_label} pushed · \"{summary_short}\"")
+                            };
+                            (true, ToastKind::Push, format!("Shipped to {br}!"), sub, false)
+                        } else {
+                            (true, ToastKind::Error, "Committed — push failed".to_string(), p.message, p.auth_error)
+                        }
+                    } else if now_clean {
+                        let sub = if amend {
+                            "Amended cleanly · Nice session.".to_string()
+                        } else {
+                            format!("{files_label} saved · Clean working tree!")
+                        };
+                        (true, ToastKind::CleanTree, "Tree spotless!".to_string(), sub, false)
+                    } else {
+                        let t = if amend { "Commit amended!" } else { "Committed!" };
+                        let sub = if summary_short.is_empty() { files_label } else { format!("{files_label} · \"{summary_short}\"") };
+                        (true, ToastKind::Commit, t.to_string(), sub, false)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.busy = false;
+                if clear_msg {
+                    v.amend = false;
+                    v.pending_clear_commit = true;
+                }
+                v.notify_toast(kind, title, subtitle, auth_err, cx);
+                v.trigger_status_refresh(cx);
+                v.trigger_history_refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_diff(&mut self, item: &FileItem, cx: &mut Context<Self>) {
+        let root = self.repo_root.clone();
+        let path = item.path.clone();
+        let path_for_state = item.path.clone();
+        let staged = item.section == FileSection::Staged;
+        let untracked = item.section == FileSection::Untracked;
+        cx.spawn(async move |this, cx| {
+            let diff_txt = cx
+                .background_executor()
+                .spawn(async move { git::get_diff(&root, &path, staged, untracked) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.diff = Some(DiffState {
+                    path: path_for_state,
+                    staged,
+                    lines: diff_txt.lines().map(|l| l.to_string()).collect(),
+                });
+                let preset = v.motion_preset();
+                v.rig.set_diff_open(true, preset);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn close_diff(&mut self, cx: &mut Context<Self>) {
+        self.rig.set_diff_open(false, self.motion_preset());
+        cx.notify();
+    }
+
+    fn execute_confirm(&mut self, action: ConfirmAction, cx: &mut Context<Self>) {
+        let root = self.repo_root.clone();
+        match action {
+            ConfirmAction::DiscardFile { path, untracked } => {
+                self.run_git_op(cx, move || git::discard_file(&root, &path, untracked), false, false);
+            }
+            ConfirmAction::DiscardAll => {
+                self.run_git_op(cx, move || git::discard_all(&root), false, false);
+            }
+            ConfirmAction::UndoCommit => {
+                self.run_git_op(cx, move || git::undo_last_commit(&root), true, false);
+            }
+            ConfirmAction::LogoutAccount(acct) => {
+                self.run_git_op(cx, move || auth::logout(&acct), false, true);
+            }
+            ConfirmAction::ArchivePlaintext => {
+                self.run_git_op(cx, auth::archive_plaintext_credentials, false, true);
+            }
+            ConfirmAction::DropStash(r) => {
+                self.run_git_op(cx, move || git::stash_drop(&root, &r), true, false);
+            }
+        }
+    }
+
+    // ---- Polished Apple-grade reusable tactile controls ----
+
+    fn icon_btn(
+        &self,
+        id: impl Into<SharedString>,
+        icon: IconName,
+        color: Hsla,
+        active_highlight: bool,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Stateful<Div> {
+        let p = &self.palette;
+        let bg = if active_highlight { p.accent_soft } else { Hsla::from(rgba(0)) };
+        let bdr = if active_highlight { p.accent_border } else { Hsla::from(rgba(0)) };
+        let hov_bg = if active_highlight { p.accent_hover } else { p.surface_hover };
+        let hov_bdr = if active_highlight { p.accent } else { p.border_strong };
+        let act_bg = p.surface_active;
+        div()
+            .id(ElementId::Name(id.into()))
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded(px(9.0))
+            .bg(bg)
+            .border_1()
+            .border_color(bdr)
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hov_bg).border_color(hov_bdr))
+            .active(move |s| s.bg(act_bg).opacity(0.86))
+            .on_click(on_click)
+            .child(vec_icon(icon, 14.0, color))
+    }
+
+    fn mini_icon_btn(
+        &self,
+        id: impl Into<SharedString>,
+        icon: IconName,
+        color: Hsla,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Stateful<Div> {
+        let hov = self.palette.surface_hover;
+        let hov_bdr = self.palette.border;
+        let act = self.palette.surface_active;
+        div()
+            .id(ElementId::Name(id.into()))
+            .w(px(22.0))
+            .h(px(22.0))
+            .rounded(px(6.5))
+            .border_1()
+            .border_color(Hsla::from(rgba(0)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hov).border_color(hov_bdr))
+            .active(move |s| s.bg(act).opacity(0.84))
+            .on_click(on_click)
+            .child(vec_icon(icon, 12.5, color))
+    }
+
+    fn chip_btn(
+        &self,
+        id: impl Into<SharedString>,
+        icon: Option<IconName>,
+        label: impl Into<SharedString>,
+        accent: bool,
+        danger: bool,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Stateful<Div> {
+        let p = &self.palette;
+        let (bg, bdr, fg, hov, hov_bdr) = if danger {
+            (p.danger_bg, p.danger, p.danger, p.surface_active, p.danger)
+        } else if accent {
+            (p.accent_soft, p.accent_border, p.accent, p.accent_hover, p.accent)
+        } else {
+            (p.surface, p.border, p.text, p.surface_hover, p.border_strong)
+        };
+        let act = p.surface_active;
+        div()
+            .id(ElementId::Name(id.into()))
+            .px(px(9.5))
+            .py(px(5.0))
+            .rounded(px(9.5))
+            .bg(bg)
+            .border_1()
+            .border_color(bdr)
+            .text_size(px(11.2))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(fg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(5.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hov).border_color(hov_bdr))
+            .active(move |s| s.bg(act).opacity(0.88))
+            .on_click(on_click)
+            .when_some(icon, |el, ic| el.child(vec_icon(ic, 12.0, fg)))
+            .child(label.into())
+    }
+
+    fn primary_btn(
+        &self,
+        id: impl Into<SharedString>,
+        icon: Option<IconName>,
+        label: impl Into<SharedString>,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Stateful<Div> {
+        let p = &self.palette;
+        let fg = p.accent_fg;
+        let base = p.accent;
+        let rim = p.specular_rim;
+        div()
+            .id(ElementId::Name(id.into()))
+            .px(px(13.5))
+            .py(px(6.5))
+            .rounded(px(10.5))
+            .bg(base)
+            .border_1()
+            .border_color(rim)
+            .text_color(fg)
+            .text_size(px(11.6))
+            .font_weight(FontWeight::SEMIBOLD)
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.92).shadow_sm())
+            .active(|s| s.opacity(0.80))
+            .on_click(on_click)
+            .when_some(icon, |el, ic| el.child(vec_icon(ic, 13.0, fg)))
+            .child(label.into())
+    }
+
+    fn render_change_row(&self, idx: usize, row: &ChangeRow, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette.clone();
+        let root = self.repo_root.clone();
+        match row {
+            ChangeRow::Header { title, count, section } => {
+                let sec = *section;
+                div()
+                    .w_full()
+                    .h(px(28.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(4.0))
+                    .pt(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(10.2))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if sec == FileSection::Conflicted { p.danger } else { p.text_dim })
+                            .child(*title)
+                            .child(
+                                div()
+                                    .px(px(5.5))
+                                    .py(px(0.5))
+                                    .rounded(px(99.0))
+                                    .bg(p.surface)
+                                    .text_size(px(9.8))
+                                    .text_color(p.text)
+                                    .child(count.to_string()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .when(sec == FileSection::Staged, |el| {
+                                let r = root.clone();
+                                el.child(self.mini_icon_btn("unstage-all", IconName::Minus, p.text_dim, cx.listener(move |this, _, _, cx| {
+                                    let r = r.clone();
+                                    this.run_git_op(cx, move || git::unstage_all(&r), false, false);
+                                })))
+                            })
+                            .when(sec == FileSection::Unstaged, |el| {
+                                let r = root.clone();
+                                el.child(self.mini_icon_btn("discard-all", IconName::Undo2, p.danger, cx.listener(move |this, _, _, cx| {
+                                    this.confirm = Some(("Discard ALL unstaged & untracked changes?".into(), ConfirmAction::DiscardAll));
+                                    cx.notify();
+                                })))
+                                .child(self.mini_icon_btn("stage-all", IconName::Plus, p.text_dim, cx.listener(move |this, _, _, cx| {
+                                    let r = r.clone();
+                                    this.run_git_op(cx, move || git::stage_all(&r), false, false);
+                                })))
+                            })
+                            .when(sec == FileSection::Untracked, |el| {
+                                let r = root.clone();
+                                el.child(self.mini_icon_btn("stage-untr", IconName::Plus, p.text_dim, cx.listener(move |this, _, _, cx| {
+                                    let r = r.clone();
+                                    this.run_git_op(cx, move || git::stage_all(&r), false, false);
+                                })))
+                            }),
+                    )
+                    .into_any_element()
+            }
+            ChangeRow::File(item) => {
+                let it = item.clone();
+                let it_diff = item.clone();
+                let kind = item.section;
+                let (base, dir_part) = match item.path.rfind('/') {
+                    Some(pos) => (item.path[pos + 1..].to_string(), item.path[..pos].to_string()),
+                    None => (item.path.clone(), String::new()),
+                };
+                let (badge_txt, badge_fg, badge_bg) = match item.status {
+                    'M' => ("M", p.warn, p.warn_bg),
+                    'A' => ("A", p.ok, p.ok_bg),
+                    '?' => ("U", p.ok, p.ok_bg),
+                    'D' => ("D", p.danger, p.danger_bg),
+                    'R' | 'C' => ("R", p.accent, p.accent_soft),
+                    _ => ("!", p.danger, p.danger_bg),
+                };
+
+                div()
+                    .id(ElementId::Name(format!("row-{idx}").into()))
+                    .w_full()
+                    .h(px(28.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(7.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(Hsla::from(rgba(0)))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.surface_hover).border_color(p.border))
+                    .active(|s| s.bg(p.surface_active))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_diff(&it_diff, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(17.0))
+                            .h(px(17.0))
+                            .flex_shrink_0()
+                            .rounded(px(5.0))
+                            .bg(badge_bg)
+                            .text_color(badge_fg)
+                            .text_size(px(9.8))
+                            .font_weight(FontWeight::BOLD)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(badge_txt),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .overflow_hidden()
+                            .child(div().text_size(px(12.0)).text_color(p.text).truncate().child(base))
+                            .when(!dir_part.is_empty(), |el| {
+                                el.child(div().text_size(px(10.3)).text_color(p.text_muted).truncate().child(dir_part))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .flex_shrink_0()
+                            .when(kind == FileSection::Staged, |el| {
+                                let fp = it.path.clone();
+                                let r = root.clone();
+                                el.child(self.mini_icon_btn(format!("un-{idx}"), IconName::Minus, p.text_dim, cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let (r, fp) = (r.clone(), fp.clone());
+                                    this.run_git_op(cx, move || git::unstage_file(&r, &fp), false, false);
+                                })))
+                            })
+                            .when(kind == FileSection::Unstaged || kind == FileSection::Untracked, |el| {
+                                let fp_d = it.path.clone();
+                                let fp_s = it.path.clone();
+                                let r_s = root.clone();
+                                let is_un = kind == FileSection::Untracked;
+                                el.child(self.mini_icon_btn(
+                                    format!("ds-{idx}"),
+                                    if is_un { IconName::Trash } else { IconName::Undo2 },
+                                    p.danger,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if this.cfg.confirm_discard {
+                                            this.confirm = Some((
+                                                format!("Discard {}?", fp_d),
+                                                ConfirmAction::DiscardFile { path: fp_d.clone(), untracked: is_un },
+                                            ));
+                                            cx.notify();
+                                        } else {
+                                            let (r, fp) = (this.repo_root.clone(), fp_d.clone());
+                                            this.run_git_op(cx, move || git::discard_file(&r, &fp, is_un), false, false);
+                                        }
+                                    }),
+                                ))
+                                .child(self.mini_icon_btn(format!("st-{idx}"), IconName::Plus, p.text_dim, cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let (r, fp) = (r_s.clone(), fp_s.clone());
+                                    this.run_git_op(cx, move || git::stage_file(&r, &fp), false, false);
+                                })))
+                            }),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_changes_tab(&self, commit_focused: bool, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette.clone();
+        let Some(ref st) = self.git_status else {
+            let title = if self.loading_repo {
+                "Loading repository…"
+            } else if !self.active_dir.is_empty() {
+                "No Git repository here"
+            } else {
+                "Open a folder in RustyFiles"
+            };
+            let dir = self.active_dir.clone();
+            return div()
+                .flex_1()
+                .min_h_0()
+                .id("empty-scroll")
+                .overflow_y_scroll()
+                .p(px(14.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(9.0))
+                        .py(px(22.0))
+                        .child(
+                            div()
+                                .w(px(44.0))
+                                .h(px(44.0))
+                                .rounded(px(14.0))
+                                .bg(p.surface)
+                                .border_1()
+                                .border_color(p.border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(vec_icon(IconName::FolderOpen, 20.0, p.accent)),
+                        )
+                        .child(div().text_size(px(13.8)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title))
+                        .when(!dir.is_empty(), |el| {
+                            el.child(div().text_size(px(11.0)).text_color(p.text_muted).child(dir.clone()))
+                        })
+                        .when(!self.loading_repo && !self.active_dir.is_empty(), |el| {
+                            let d = self.active_dir.clone();
+                            el.child(self.primary_btn("init-repo", Some(IconName::GitBranch), "Initialize Git Repo", cx.listener(move |this, _, _, cx| {
+                                let d = d.clone();
+                                this.run_git_op(cx, move || git::init_repo(&d), false, false);
+                            })))
+                        })
+                        .when(!self.recent_repos.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .mt(px(14.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(div().text_size(px(10.0)).font_weight(FontWeight::BOLD).text_color(p.text_muted).child("RECENTLY VISITED IN RUSTYFILES"))
+                                    .children(self.recent_repos.iter().take(6).enumerate().map(|(i, r)| {
+                                        let rp = r.path.clone();
+                                        div()
+                                            .id(ElementId::Name(format!("recent-empty-{i}").into()))
+                                            .px(px(10.0))
+                                            .py(px(8.0))
+                                            .rounded(px(11.0))
+                                            .bg(p.surface)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(p.surface_hover).border_color(p.border_strong))
+                                            .active(|s| s.bg(p.surface_active))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.cfg.locked_repo = rp.clone();
+                                                config::add_recent_repo(&mut this.cfg, &rp);
+                                                config::save(&this.cfg);
+                                                this.repo_root = rp.clone();
+                                                this.trigger_status_refresh(cx);
+                                                cx.notify();
+                                            }))
+                                            .child(div().text_size(px(12.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(r.name.clone()))
+                                            .child(div().text_size(px(10.2)).text_color(p.text_muted).truncate().child(r.path.clone()))
+                                    })),
+                            )
+                        }),
+                )
+                .into_any_element();
+        };
+
+        let amend = self.amend;
+        let row_count = self.flat_rows.len();
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(12.0))
+            .when(!st.in_progress.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .p(px(9.0))
+                        .rounded(px(11.0))
+                        .bg(p.warn_bg)
+                        .border_1()
+                        .border_color(p.warn)
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(vec_icon(IconName::CircleAlert, 14.0, p.warn))
+                        .child(div().text_size(px(11.0)).text_color(p.text).child(format!("{} in progress — resolve conflicts first.", st.in_progress.to_uppercase()))),
+                )
+            })
+            // Commit Composer (fixed at top, never scrolls away!)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(10.0))
+                    .rounded(px(14.0))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(if commit_focused { p.accent } else { p.border })
+                            .bg(p.input_bg)
+                            .px(px(2.0))
+                            .py(px(2.0))
+                            .hover(|s| if commit_focused { s } else { s.border_color(p.border_strong) })
+                            .child(Input::new(&self.commit_input).appearance(false)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .id("chk-amend")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .px(px(4.0))
+                                    .py(px(3.0))
+                                    .rounded(px(7.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.surface_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.amend = !this.amend;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(15.0))
+                                            .h(px(15.0))
+                                            .rounded(px(4.5))
+                                            .border_1()
+                                            .border_color(if amend { p.accent } else { p.border_strong })
+                                            .bg(if amend { p.accent } else { Hsla::from(rgba(0)) })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(amend, |el| el.child(vec_icon(IconName::Check, 10.5, p.accent_fg))),
+                                    )
+                                    .child(div().text_size(px(11.2)).text_color(p.text_dim).child("Amend")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(self.primary_btn("btn-commit", Some(IconName::GitCommitHorizontal), "Commit", cx.listener(|this, _, _, cx| {
+                                        this.do_commit(false, cx);
+                                    })))
+                                    .child(self.chip_btn("btn-commit-push", Some(IconName::ArrowUp), "Push", true, false, cx.listener(|this, _, _, cx| {
+                                        this.do_commit(true, cx);
+                                    }))),
+                            ),
+                    ),
+            )
+            // True 240Hz Virtualized File List (`uniform_list`) — zero lag even on 3,500 files!
+            .when(row_count > 0, |el| {
+                el.child(
+                    uniform_list(
+                        "changes-virtual-list",
+                        row_count,
+                        cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                            range
+                                .filter_map(|ix| this.flat_rows.get(ix).cloned().map(|r| (ix, r)))
+                                .map(|(ix, row)| this.render_change_row(ix, &row, cx))
+                                .collect()
+                        }),
+                    )
+                    .flex_1()
+                    .min_h_0(),
+                )
+            })
+            .when(row_count == 0, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(7.0))
+                        .py(px(28.0))
+                        .rounded(px(14.0))
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.border)
+                        .child(vec_icon(IconName::CircleCheck, 24.0, p.ok))
+                        .child(div().text_size(px(12.8)).font_weight(FontWeight::MEDIUM).text_color(p.text).child("Working tree clean"))
+                        .child(self.chip_btn("undo-clean", Some(IconName::Undo2), "Undo last commit", false, false, cx.listener(|this, _, _, cx| {
+                            this.confirm = Some(("Undo last commit? (Changes stay staged)".into(), ConfirmAction::UndoCommit));
+                            cx.notify();
+                        }))),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_history_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette.clone();
+        let root = self.repo_root.clone();
+        div()
+            .id("history-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .p(px(11.0))
+                            .rounded(px(14.0))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(vec_icon(IconName::Archive, 13.5, p.accent))
+                                            .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(format!("Stashes ({})", self.stashes.len()))),
+                                    )
+                                    .child(self.chip_btn("stash-push", Some(IconName::Plus), "Stash", true, false, cx.listener(|this, _, _, cx| {
+                                        let msg = this.stash_input.read(cx).value().to_string();
+                                        let r = this.repo_root.clone();
+                                        if !r.is_empty() {
+                                            this.run_git_op(cx, move || git::stash_push(&r, &msg), true, false);
+                                        }
+                                    }))),
+                            )
+                            .child(div().rounded(px(9.0)).border_1().border_color(p.border).bg(p.input_bg).child(Input::new(&self.stash_input).appearance(false)))
+                            .when(self.stashes.is_empty(), |el| el.child(div().text_size(px(11.0)).text_color(p.text_muted).child("No stashes saved.")))
+                            .children(self.stashes.iter().enumerate().map(|(i, s)| {
+                                let ref_p = s.reference.clone();
+                                let ref_d = s.reference.clone();
+                                let r_pop = root.clone();
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .p(px(7.0))
+                                    .rounded(px(9.0))
+                                    .bg(p.input_bg)
+                                    .child(div().flex_1().min_w_0().truncate().text_size(px(11.2)).text_color(p.text).child(format!("{} · {}", s.reference, s.message)))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(4.0))
+                                            .child(self.chip_btn(format!("pop-{i}"), None, "Pop", true, false, cx.listener(move |this, _, _, cx| {
+                                                let (r, rf) = (r_pop.clone(), ref_p.clone());
+                                                this.run_git_op(cx, move || git::stash_pop(&r, &rf), true, false);
+                                            })))
+                                            .child(self.chip_btn(format!("drop-{i}"), None, "Drop", false, true, cx.listener(move |this, _, _, cx| {
+                                                this.confirm = Some((format!("Drop {ref_d}?"), ConfirmAction::DropStash(ref_d.clone())));
+                                                cx.notify();
+                                            }))),
+                                    )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .p(px(11.0))
+                            .rounded(px(14.0))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(vec_icon(IconName::Clock, 13.5, p.accent))
+                                            .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Recent Commits")),
+                                    )
+                                    .child(self.chip_btn("undo-hist", Some(IconName::Undo2), "Undo Last", false, false, cx.listener(|this, _, _, cx| {
+                                        this.confirm = Some(("Undo last commit? (Changes stay staged)".into(), ConfirmAction::UndoCommit));
+                                        cx.notify();
+                                    }))),
+                            )
+                            .when(self.commits.is_empty(), |el| el.child(div().text_size(px(11.0)).text_color(p.text_muted).child("No commits yet.")))
+                            .children(self.commits.iter().map(|c| {
+                                div()
+                                    .p(px(8.0))
+                                    .rounded(px(10.0))
+                                    .bg(p.input_bg)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(div().text_size(px(11.8)).font_weight(FontWeight::MEDIUM).text_color(p.text).truncate().child(c.subject.clone()))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.0))
+                                            .text_size(px(10.2))
+                                            .child(div().px(px(5.0)).rounded(px(5.0)).bg(p.accent_soft).text_color(p.accent).child(c.short.clone()))
+                                            .child(div().text_color(p.text_dim).child(c.author.clone()))
+                                            .child(div().text_color(p.text_muted).child(c.rel.clone())),
+                                    )
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_accounts_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette.clone();
+        let warn = self.auth.global_override_store || !self.auth.using_manager;
+        let origin_url = self.git_status.as_ref().map(|s| s.origin_url.clone()).unwrap_or_default();
+        let is_gh_ssh = self.git_status.as_ref().map(|s| s.is_github && s.is_ssh).unwrap_or(false);
+
+        div()
+            .id("accounts-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .when(warn, |el| {
+                        el.child(
+                            div()
+                                .p(px(11.0))
+                                .rounded(px(13.0))
+                                .bg(p.warn_bg)
+                                .border_1()
+                                .border_color(p.warn)
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(vec_icon(IconName::ShieldAlert, 15.0, p.warn))
+                                        .child(div().text_size(px(11.8)).font_weight(FontWeight::BOLD).text_color(p.text).child("Plaintext credential store detected")),
+                                )
+                                .child(div().text_size(px(10.8)).text_color(p.text_dim).child("Git is using credential.helper=store instead of Windows Credential Manager, which can break GitHub logins or re-prompt."))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(6.0))
+                                        .child(self.primary_btn("fix-helper", Some(IconName::ShieldCheck), "Use Secure Vault", cx.listener(|this, _, _, cx| {
+                                            this.run_git_op(cx, auth::fix_credential_helper, false, true);
+                                        })))
+                                        .when(self.auth.has_plaintext_credentials, |el2| {
+                                            el2.child(self.chip_btn("arch-cred", None, "Archive Plaintext", false, false, cx.listener(|this, _, _, cx| {
+                                                this.confirm = Some(("Back up & remove plaintext ~/.git-credentials?".into(), ConfirmAction::ArchivePlaintext));
+                                                cx.notify();
+                                            })))
+                                        }),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .p(px(11.0))
+                            .rounded(px(14.0))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(vec_icon(IconName::ShieldCheck, 14.0, p.accent))
+                                            .child(div().text_size(px(12.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("GitHub Accounts")),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(7.5))
+                                            .py(px(2.0))
+                                            .rounded(px(99.0))
+                                            .bg(if self.auth.using_manager { p.ok_bg } else { p.warn_bg })
+                                            .text_color(if self.auth.using_manager { p.ok } else { p.warn })
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(if self.auth.using_manager {
+                                                format!("GCM {}", self.auth.gcm_version)
+                                            } else {
+                                                format!("helper: {}", if self.auth.effective_helper.is_empty() { "none" } else { &self.auth.effective_helper })
+                                            }),
+                                    ),
+                            )
+                            .child(div().text_size(px(10.8)).text_color(p.text_dim).child("Sign in once via browser OAuth—tokens stay encrypted in Windows Credential Manager across Git, VS Code & RustyFiles."))
+                            .when(self.auth.accounts.is_empty(), |el| {
+                                el.child(div().text_size(px(11.0)).text_color(p.text_muted).child("No GitHub accounts linked in vault yet."))
+                            })
+                            .children(self.auth.accounts.iter().enumerate().map(|(i, acct)| {
+                                let a_def = acct.clone();
+                                let a_loc = acct.clone();
+                                let a_out = acct.clone();
+                                let is_def = self.auth.global_github_user == *acct;
+                                let is_loc = self.auth.local_github_user == *acct;
+                                let has_repo = !self.repo_root.is_empty();
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .p(px(8.5))
+                                    .rounded(px(11.0))
+                                    .bg(p.input_bg)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.0))
+                                            .child(div().text_size(px(12.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(format!("@{acct}")))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap(px(4.0))
+                                                    .when(is_def, |el| el.child(div().px(px(5.0)).rounded(px(5.0)).bg(p.accent_soft).text_color(p.accent).text_size(px(9.0)).font_weight(FontWeight::BOLD).child("DEFAULT")))
+                                                    .when(is_loc, |el| el.child(div().px(px(5.0)).rounded(px(5.0)).bg(p.warn_bg).text_color(p.warn).text_size(px(9.0)).font_weight(FontWeight::BOLD).child("THIS REPO"))),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(4.0))
+                                            .when(!is_def, |el| {
+                                                el.child(self.chip_btn(format!("def-{i}"), None, "Default", false, false, cx.listener(move |this, _, _, cx| {
+                                                    let a = a_def.clone();
+                                                    this.run_git_op(cx, move || auth::bind_account(&a, false, ""), false, true);
+                                                })))
+                                            })
+                                            .when(has_repo && !is_loc, |el| {
+                                                el.child(self.chip_btn(format!("loc-{i}"), None, "Bind", true, false, cx.listener(move |this, _, _, cx| {
+                                                    let (a, r) = (a_loc.clone(), this.repo_root.clone());
+                                                    this.run_git_op(cx, move || auth::bind_account(&a, true, &r), false, true);
+                                                })))
+                                            })
+                                            .child(self.chip_btn(format!("out-{i}"), Some(IconName::LogOut), "", false, true, cx.listener(move |this, _, _, cx| {
+                                                this.confirm = Some((format!("Unlink @{a_out} from vault?"), ConfirmAction::LogoutAccount(a_out.clone())));
+                                                cx.notify();
+                                            }))),
+                                    )
+                            }))
+                            .child(self.primary_btn("gh-login", Some(IconName::LogIn), "Link GitHub Account (Browser)", cx.listener(|this, _, _, cx| {
+                                this.toast("Complete sign-in in your browser…", true, false, cx);
+                                this.run_git_op(cx, auth::login_browser, false, true);
+                            })))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .pt(px(5.0))
+                                    .border_t_1()
+                                    .border_color(p.border)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(vec_icon(IconName::KeyRound, 11.5, p.text_muted))
+                                            .child(div().text_size(px(10.5)).text_color(p.text_muted).child("Or save a Personal Access Token directly into Vault")),
+                                    )
+                                    .child(div().rounded(px(9.0)).border_1().border_color(p.border).bg(p.input_bg).child(Input::new(&self.pat_user_input).appearance(false)))
+                                    .child(div().rounded(px(9.0)).border_1().border_color(p.border).bg(p.input_bg).child(Input::new(&self.pat_token_input).appearance(false)))
+                                    .child(self.chip_btn("save-pat", Some(IconName::KeyRound), "Save Token to Vault", false, false, cx.listener(|this, _, _, cx| {
+                                        let u = this.pat_user_input.read(cx).value().to_string();
+                                        let t = this.pat_token_input.read(cx).value().to_string();
+                                        this.run_git_op(cx, move || auth::save_pat(&u, &t), false, true);
+                                    }))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(11.0))
+                            .rounded(px(14.0))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(vec_icon(IconName::Globe, 13.5, p.accent))
+                                            .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Remote Connection")),
+                                    )
+                                    .child(self.chip_btn("test-remote", Some(IconName::Check), "Test Auth", true, false, cx.listener(|this, _, _, cx| {
+                                        let r = this.repo_root.clone();
+                                        this.run_git_op(cx, move || auth::test_remote(&r), false, false);
+                                    }))),
+                            )
+                            .child(div().p(px(7.0)).rounded(px(9.0)).bg(p.input_bg).text_size(px(10.6)).text_color(p.text_dim).truncate().child(if origin_url.is_empty() { "No origin remote configured".into() } else { origin_url.clone() }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(6.0))
+                                    .child(div().flex_1().rounded(px(9.0)).border_1().border_color(p.border).bg(p.input_bg).child(Input::new(&self.remote_input).appearance(false)))
+                                    .child(self.chip_btn("set-remote", None, "Save", false, false, cx.listener(|this, _, _, cx| {
+                                        let u = this.remote_input.read(cx).value().to_string();
+                                        let r = this.repo_root.clone();
+                                        this.run_git_op(cx, move || git::set_remote(&r, &u), false, false);
+                                    }))),
+                            )
+                            .when(is_gh_ssh, |el| {
+                                let o = origin_url.clone();
+                                el.child(self.chip_btn("sw-https", Some(IconName::ShieldCheck), "Switch SSH → HTTPS (Credential Manager)", true, false, cx.listener(move |this, _, _, cx| {
+                                    let (r, o) = (this.repo_root.clone(), o.clone());
+                                    this.run_git_op(cx, move || git::switch_remote_https(&r, &o), false, false);
+                                })))
+                            })
+                            .when(!self.auth.ssh_keys.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(div().text_size(px(10.5)).text_color(p.text_muted).child(format!("SSH: {}", self.auth.ssh_keys.join(", "))))
+                                        .child(self.chip_btn("test-ssh", None, "Test SSH", false, false, cx.listener(|this, _, _, cx| {
+                                            this.run_git_op(cx, auth::test_ssh, false, false);
+                                        }))),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .p(px(11.0))
+                            .rounded(px(14.0))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(vec_icon(IconName::User, 13.5, p.accent))
+                                    .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Commit Identity")),
+                            )
+                            .child(div().rounded(px(9.0)).border_1().border_color(p.border).bg(p.input_bg).child(Input::new(&self.id_name_input).appearance(false)))
+                            .child(div().rounded(px(9.0)).border_1().border_color(p.border).bg(p.input_bg).child(Input::new(&self.id_email_input).appearance(false)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(6.0))
+                                    .child(self.chip_btn("id-glob", None, "Save Global", false, false, cx.listener(|this, _, _, cx| {
+                                        let n = this.id_name_input.read(cx).value().to_string();
+                                        let e = this.id_email_input.read(cx).value().to_string();
+                                        this.run_git_op(cx, move || auth::save_identity(&n, &e, false, ""), false, true);
+                                    })))
+                                    .child(self.chip_btn("id-loc", None, "Save This Repo", true, false, cx.listener(|this, _, _, cx| {
+                                        let n = this.id_name_input.read(cx).value().to_string();
+                                        let e = this.id_email_input.read(cx).value().to_string();
+                                        let r = this.repo_root.clone();
+                                        this.run_git_op(cx, move || auth::save_identity(&n, &e, true, &r), false, true);
+                                    }))),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn setting_toggle(
+        &self,
+        id: impl Into<SharedString>,
+        label: &'static str,
+        sub: Option<&'static str>,
+        checked: bool,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Stateful<Div> {
+        let p = &self.palette;
+        let hov = p.surface_hover;
+        div()
+            .id(ElementId::Name(id.into()))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .px(px(6.0))
+            .py(px(6.5))
+            .rounded(px(9.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hov))
+            .on_click(on_click)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().text_size(px(11.8)).text_color(p.text).child(label))
+                    .when_some(sub, |el, s| el.child(div().text_size(px(10.0)).text_color(p.text_muted).child(s))),
+            )
+            .child(
+                div()
+                    .w(px(34.0))
+                    .h(px(19.0))
+                    .flex_shrink_0()
+                    .rounded(px(99.0))
+                    .bg(if checked { p.accent } else { p.surface_active })
+                    .flex()
+                    .items_center()
+                    .px(px(2.5))
+                    .when(checked, |el| el.justify_end())
+                    .when(!checked, |el| el.justify_start())
+                    .child(div().w(px(14.0)).h(px(14.0)).rounded(px(99.0)).bg(rgb(0xFFFFFF))),
+            )
+    }
+
+    fn render_settings_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette.clone();
+        let autostart = platform::is_autostart_enabled();
+        let sync_label = if !self.cfg.sync_rustyfiles_theme {
+            format!("Manual · {}", p.active_theme_label)
+        } else if p.rf_found {
+            format!("Synced · {}", p.active_theme_label)
+        } else {
+            "RustyFiles settings.toml not found".to_string()
+        };
+
+        div()
+            .id("settings-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    // ---- RUSTYFILES THEME SYNCING CARD ----
+                    .child(
+                        div()
+                            .p(px(11.0))
+                            .rounded(px(14.0))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(vec_icon(IconName::Palette, 14.0, p.accent))
+                                            .child(div().text_size(px(12.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("RustyFiles Theme Sync")),
+                                    )
+                                    .child(self.chip_btn("sync-theme-now", Some(IconName::RefreshCw), "Sync", true, false, cx.listener(|this, _, _, cx| {
+                                        this.reload_theme_now(cx);
+                                        this.toast("Synced theme with RustyFiles", true, false, cx);
+                                    }))),
+                            )
+                            // Live Swatch Status Pill
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(9.0))
+                                    .py(px(7.0))
+                                    .rounded(px(10.0))
+                                    .bg(p.input_bg)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(div().w(px(12.0)).h(px(12.0)).rounded(px(99.0)).bg(p.accent).border_1().border_color(p.border_strong))
+                                            .child(div().text_size(px(11.2)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(sync_label)),
+                                    )
+                                    .when(!p.rf_font.is_empty(), |el| {
+                                        el.child(div().text_size(px(10.0)).text_color(p.text_muted).child(p.rf_font.clone()))
+                                    }),
+                            )
+                            .child(self.setting_toggle(
+                                "set-rf-theme",
+                                "Auto-sync RustyFiles palette",
+                                Some("Live-watches settings.toml & accent color"),
+                                self.cfg.sync_rustyfiles_theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.cfg.sync_rustyfiles_theme = !this.cfg.sync_rustyfiles_theme;
+                                    config::save(&this.cfg);
+                                    this.reload_theme_now(cx);
+                                }),
+                            ))
+                            .child(self.setting_toggle(
+                                "set-rf-font",
+                                "Match RustyFiles UI font",
+                                Some("Use RustyFiles' configured font family"),
+                                self.cfg.sync_rustyfiles_font,
+                                cx.listener(|this, _, _, cx| {
+                                    this.cfg.sync_rustyfiles_font = !this.cfg.sync_rustyfiles_font;
+                                    config::save(&this.cfg);
+                                    this.reload_theme_now(cx);
+                                }),
+                            ))
+                            // Mode Segmented Picker
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(div().text_size(px(10.3)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("MODE"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(4.0))
+                                            .p(px(3.0))
+                                            .rounded(px(10.0))
+                                            .bg(p.input_bg)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .children([
+                                                ("auto", "Auto (RF)", IconName::Sparkles),
+                                                ("dark", "Dark", IconName::Moon),
+                                                ("light", "Light", IconName::Sun),
+                                            ].into_iter().map(|(val, lbl, ic)| {
+                                                let active = self.cfg.theme_override == val;
+                                                let hov = p.surface_hover;
+                                                div()
+                                                    .id(ElementId::Name(format!("mode-{val}").into()))
+                                                    .flex_1()
+                                                    .py(px(5.0))
+                                                    .rounded(px(7.5))
+                                                    .bg(if active { p.tab_pill_bg } else { Hsla::from(rgba(0)) })
+                                                    .border_1()
+                                                    .border_color(if active { p.accent_border } else { Hsla::from(rgba(0)) })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .gap(px(4.0))
+                                                    .text_size(px(11.0))
+                                                    .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                                    .text_color(if active { p.accent } else { p.text_dim })
+                                                    .cursor_pointer()
+                                                    .hover(move |s| if active { s } else { s.bg(hov) })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.cfg.theme_override = val.into();
+                                                        config::save(&this.cfg);
+                                                        this.reload_theme_now(cx);
+                                                    }))
+                                                    .child(vec_icon(ic, 11.5, if active { p.accent } else { p.text_dim }))
+                                                    .child(lbl)
+                                            })),
+                                    ),
+                            )
+                            // Glass Surface Picker
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(div().text_size(px(10.3)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("GLASS SURFACE"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(4.0))
+                                            .p(px(3.0))
+                                            .rounded(px(10.0))
+                                            .bg(p.input_bg)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .children([
+                                                ("obsidian", "Obsidian"),
+                                                ("frosted", "Frosted"),
+                                                ("tinted", "Accent Tint"),
+                                            ].into_iter().map(|(val, lbl)| {
+                                                let active = self.cfg.glass_style == val;
+                                                let hov = p.surface_hover;
+                                                div()
+                                                    .id(ElementId::Name(format!("glass-{val}").into()))
+                                                    .flex_1()
+                                                    .py(px(5.0))
+                                                    .rounded(px(7.5))
+                                                    .bg(if active { p.tab_pill_bg } else { Hsla::from(rgba(0)) })
+                                                    .border_1()
+                                                    .border_color(if active { p.accent_border } else { Hsla::from(rgba(0)) })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(11.0))
+                                                    .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                                    .text_color(if active { p.accent } else { p.text_dim })
+                                                    .cursor_pointer()
+                                                    .hover(move |s| if active { s } else { s.bg(hov) })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.cfg.glass_style = val.into();
+                                                        config::save(&this.cfg);
+                                                        this.reload_theme_now(cx);
+                                                    }))
+                                                    .child(lbl)
+                                            })),
+                                    ),
+                            )
+                            // Installed Custom RustyFiles Theme Packs with Live Color Swatches
+                            .when(!self.available_rf_themes.is_empty(), |el| {
+                                let follow_sub = if p.rf_theme_folder.is_empty() {
+                                    "Follow RF".to_string()
+                                } else {
+                                    format!("Auto ({})", theme::pretty_theme_name(&p.rf_theme_folder))
+                                };
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(5.0))
+                                        .child(div().text_size(px(10.3)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("RUSTYFILES THEME PACKS"))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(5.0))
+                                                .child(self.chip_btn("rf-th-auto", Some(IconName::Sparkles), follow_sub, self.cfg.rustyfiles_theme_pick == "auto", false, cx.listener(|this, _, _, cx| {
+                                                    this.cfg.rustyfiles_theme_pick = "auto".into();
+                                                    config::save(&this.cfg);
+                                                    this.reload_theme_now(cx);
+                                                })))
+                                                .child(self.chip_btn("rf-th-none", None, "Default", self.cfg.rustyfiles_theme_pick == "none", false, cx.listener(|this, _, _, cx| {
+                                                    this.cfg.rustyfiles_theme_pick = "none".into();
+                                                    config::save(&this.cfg);
+                                                    this.reload_theme_now(cx);
+                                                })))
+                                                .children(self.available_rf_themes.iter().enumerate().map(|(i, th)| {
+                                                    let folder = th.folder.clone();
+                                                    let active = self.cfg.rustyfiles_theme_pick == th.folder;
+                                                    let hov = p.surface_hover;
+                                                    let hov_bdr = p.border_strong;
+                                                    let act_bg = p.surface_active;
+                                                    div()
+                                                        .id(ElementId::Name(format!("rf-th-{i}").into()))
+                                                        .px(px(8.5))
+                                                        .py(px(5.0))
+                                                        .rounded(px(9.5))
+                                                        .bg(if active { p.accent_soft } else { p.input_bg })
+                                                        .border_1()
+                                                        .border_color(if active { p.accent } else { p.border })
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .cursor_pointer()
+                                                        .hover(move |s| if active { s } else { s.bg(hov).border_color(hov_bdr) })
+                                                        .active(move |s| s.bg(act_bg))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.cfg.rustyfiles_theme_pick = folder.clone();
+                                                            config::save(&this.cfg);
+                                                            this.reload_theme_now(cx);
+                                                        }))
+                                                        .child(
+                                                            div()
+                                                                .w(px(14.0))
+                                                                .h(px(14.0))
+                                                                .rounded(px(99.0))
+                                                                .bg(rgb(th.bg_hex))
+                                                                .border_1()
+                                                                .border_color(p.border_strong)
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(rgb(th.accent_hex))),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.0))
+                                                                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                                                .text_color(if active { p.accent } else { p.text })
+                                                                .child(th.label.clone()),
+                                                        )
+                                                })),
+                                        ),
+                                )
+                            }),
+                    )
+                    // ---- MOTION & FEEL ----
+                    .child(
+                        div()
+                            .p(px(11.0))
+                            .rounded(px(14.0))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(vec_icon(IconName::Sparkles, 13.5, p.accent))
+                                    .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Animation Feel")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.0))
+                                    .p(px(3.0))
+                                    .rounded(px(10.0))
+                                    .bg(p.input_bg)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .children([
+                                        ("dynamic", "Dynamic Island"),
+                                        ("snappy", "Snappy"),
+                                        ("reduced", "Reduced"),
+                                    ].into_iter().map(|(val, lbl)| {
+                                        let active = self.cfg.motion_preset == val;
+                                        let hov = p.surface_hover;
+                                        div()
+                                            .id(ElementId::Name(format!("mot-{val}").into()))
+                                            .flex_1()
+                                            .py(px(5.0))
+                                            .rounded(px(7.5))
+                                            .bg(if active { p.tab_pill_bg } else { Hsla::from(rgba(0)) })
+                                            .border_1()
+                                            .border_color(if active { p.accent_border } else { Hsla::from(rgba(0)) })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.0))
+                                            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                            .text_color(if active { p.accent } else { p.text_dim })
+                                            .cursor_pointer()
+                                            .hover(move |s| if active { s } else { s.bg(hov) })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.cfg.motion_preset = val.into();
+                                                config::save(&this.cfg);
+                                                this.toast(format!("Motion set to {lbl}"), true, false, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(lbl)
+                                    })),
+                            ),
+                    )
+                    // ---- TRACKING & BEHAVIOR ----
+                    .child(
+                        div()
+                            .p(px(11.0))
+                            .rounded(px(14.0))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .mb(px(4.0))
+                                    .child(vec_icon(IconName::SlidersHorizontal, 13.5, p.accent))
+                                    .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Behavior")),
+                            )
+                            .child(self.setting_toggle("set-rf", "Follow active RustyFiles folder", None, self.cfg.track_rustyfiles, cx.listener(|this, _, _, cx| {
+                                this.cfg.track_rustyfiles = !this.cfg.track_rustyfiles;
+                                if this.cfg.track_rustyfiles { this.cfg.locked_repo.clear(); }
+                                config::save(&this.cfg);
+                                cx.notify();
+                            })))
+                            .child(self.setting_toggle("set-auto", "Launch at Windows sign-in", None, autostart, cx.listener(move |this, _, _, cx| {
+                                let ok = platform::set_autostart(!autostart);
+                                this.toast(if ok && !autostart { "Auto-start enabled" } else { "Auto-start disabled" }, ok, false, cx);
+                                cx.notify();
+                            })))
+                            .child(self.setting_toggle("set-untr", "Show untracked files", None, self.cfg.show_untracked, cx.listener(|this, _, _, cx| {
+                                this.cfg.show_untracked = !this.cfg.show_untracked;
+                                config::save(&this.cfg);
+                                this.rebuild_flat_rows();
+                                cx.notify();
+                            })))
+                            .child(self.setting_toggle("set-conf", "Confirm before discarding", None, self.cfg.confirm_discard, cx.listener(|this, _, _, cx| {
+                                this.cfg.confirm_discard = !this.cfg.confirm_discard;
+                                config::save(&this.cfg);
+                                cx.notify();
+                            })))
+                            .child(self.setting_toggle("set-up", "Auto-set upstream on first push", None, self.cfg.default_push_set_upstream, cx.listener(|this, _, _, cx| {
+                                this.cfg.default_push_set_upstream = !this.cfg.default_push_set_upstream;
+                                config::save(&this.cfg);
+                                cx.notify();
+                            })))
+                            // 4-Way Island Dock Picker
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .pt(px(8.0))
+                                    .mt(px(4.0))
+                                    .border_t_1()
+                                    .border_color(p.border)
+                                    .child(div().text_size(px(10.3)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("ISLAND POSITION"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(4.0))
+                                            .p(px(3.0))
+                                            .rounded(px(10.0))
+                                            .bg(p.input_bg)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .children([
+                                                (DockMode::Right, "Right", IconName::PanelRight),
+                                                (DockMode::Left, "Left", IconName::PanelLeft),
+                                                (DockMode::Top, "Top", IconName::PanelTop),
+                                                (DockMode::Float, "Float", IconName::CircleDot),
+                                            ].into_iter().map(|(mode, lbl, ic)| {
+                                                let active = self.cfg.dock() == mode;
+                                                let hov = p.surface_hover;
+                                                div()
+                                                    .id(ElementId::Name(format!("dock-{lbl}").into()))
+                                                    .flex_1()
+                                                    .py(px(5.0))
+                                                    .rounded(px(7.5))
+                                                    .bg(if active { p.tab_pill_bg } else { Hsla::from(rgba(0)) })
+                                                    .border_1()
+                                                    .border_color(if active { p.accent_border } else { Hsla::from(rgba(0)) })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .gap(px(3.5))
+                                                    .text_size(px(10.8))
+                                                    .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                                    .text_color(if active { p.accent } else { p.text_dim })
+                                                    .cursor_pointer()
+                                                    .hover(move |s| if active { s } else { s.bg(hov) })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.set_dock_mode(mode, cx);
+                                                    }))
+                                                    .child(vec_icon(ic, 11.5, if active { p.accent } else { p.text_dim }))
+                                                    .child(lbl)
+                                            })),
+                                    )
+                                    .child(div().text_size(px(10.0)).text_color(p.text_muted).child("Tip: drag the pill/circle or header grip anywhere to snap or float.")),
+                            ),
+                    )
+                    // ---- FOOTER / QUIT ----
+                    .child(
+                        div()
+                            .p(px(11.0))
+                            .rounded(px(14.0))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("HyperGit Native GPUI"))
+                                    .child(div().text_size(px(10.5)).text_color(p.text_muted).child("v0.5.0 · DX11 · 240Hz")),
+                            )
+                            .child(div().text_size(px(10.8)).text_color(p.text_dim).child("Toggle anytime with Ctrl+Alt+G. Rendered natively on rf-gpui DirectX 11."))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(6.0))
+                                    .child(self.chip_btn("open-dir", Some(IconName::FolderOpen), "Open Folder", false, false, cx.listener(|this, _, _, _| {
+                                        let dir = if !this.repo_root.is_empty() { &this.repo_root } else { &this.active_dir };
+                                        platform::open_folder(dir);
+                                    })))
+                                    .child(self.chip_btn("quit-app", Some(IconName::Power), "Quit HyperGit", false, true, cx.listener(|_, _, _, cx| {
+                                        cx.quit();
+                                    }))),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_panel(&self, c_t: f32, tab_x: f32, tab_fade: f32, diff_t: f32, pop_t: f32, toast_t: f32, celeb_t: f32, commit_focused: bool, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette.clone();
+        let is_locked = !self.cfg.locked_repo.is_empty();
+        let repo_title = self
+            .git_status
+            .as_ref()
+            .map(|s| s.repo_name.clone())
+            .or_else(|| Path::new(&self.active_dir).file_name().and_then(|s| s.to_str()).map(|s| s.to_string()))
+            .unwrap_or_else(|| "HyperGit".into());
+        let repo_sub = self
+            .git_status
+            .as_ref()
+            .map(|s| s.repo_root.clone())
+            .unwrap_or_else(|| if self.active_dir.is_empty() { "Tracking RustyFiles…".into() } else { self.active_dir.clone() });
+        let total_changes = self.git_status.as_ref().map(|s| s.total_changes(self.cfg.show_untracked)).unwrap_or(0);
+        let auth_warn = self.auth.gcm_available && (self.auth.global_override_store || !self.auth.using_manager);
+
+        // Sliding tab pill geometry inside 414px panel (12px outer padding -> 390px track -> 4 tabs = 97.5px each)
+        let tab_track_w = 390.0_f32;
+        let tab_slot_w = tab_track_w / 4.0;
+        let indicator_left = tab_x.clamp(0.0, 3.0) * tab_slot_w;
+
+        div()
+            .size_full()
+            .opacity(c_t.clamp(0.0, 1.0))
+            .flex()
+            .flex_col()
+            .relative()
+            // Subtle top specular ambient glow (gives real machined glass depth)
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(56.0))
+                    .bg(p.panel_header_tint),
+            )
+            // Top 1px specular rim highlight
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(24.0))
+                    .right(px(24.0))
+                    .h(px(1.0))
+                    .bg(p.specular_rim),
+            )
+            // Top Header
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .px(px(12.0))
+                    .py(px(11.0))
+                    .border_b_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .id("repo-picker")
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(9.0))
+                            .px(px(7.0))
+                            .py(px(5.0))
+                            .rounded(px(11.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.surface))
+                            .active(|s| s.bg(p.surface_active))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.repo_popover = !this.repo_popover;
+                                this.branch_popover = false;
+                                let open = this.repo_popover;
+                                this.rig.set_popover_open(open, this.motion_preset());
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .w(px(9.0))
+                                    .h(px(9.0))
+                                    .rounded(px(99.0))
+                                    .flex_shrink_0()
+                                    .bg(if self.git_status.is_none() { p.text_muted } else if total_changes > 0 { p.warn } else { p.ok }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(div().text_size(px(13.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).truncate().child(repo_title))
+                                            .child(
+                                                div()
+                                                    .px(px(5.5))
+                                                    .py(px(0.5))
+                                                    .rounded(px(5.0))
+                                                    .bg(if is_locked { p.warn_bg } else { p.accent_soft })
+                                                    .text_color(if is_locked { p.warn } else { p.accent })
+                                                    .text_size(px(9.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .child(if is_locked { "PIN" } else { "RF" }),
+                                            ),
+                                    )
+                                    .child(div().text_size(px(10.2)).text_color(p.text_muted).truncate().child(repo_sub)),
+                            )
+                            .child(vec_icon(IconName::ChevronDown, 13.5, p.text_muted)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .id("hdr-drag")
+                                    .w(px(22.0))
+                                    .h(px(28.0))
+                                    .rounded(px(7.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.surface_hover))
+                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| {
+                                        this.drag_armed = Some(platform::cursor_pos());
+                                    }))
+                                    .child(vec_icon(IconName::GripVertical, 13.0, p.text_muted)),
+                            )
+                            .child(self.icon_btn("hdr-refresh", IconName::RefreshCw, p.text_dim, false, cx.listener(|this, _, _, cx| {
+                                this.trigger_status_refresh(cx);
+                                this.trigger_auth_refresh(cx);
+                            })))
+                            .child(self.icon_btn("hdr-term", IconName::Terminal, p.text_dim, false, cx.listener(|this, _, _, cx| {
+                                let target = if !this.repo_root.is_empty() { this.repo_root.clone() } else { this.active_dir.clone() };
+                                if platform::open_terminal(&target) {
+                                    this.toast("Opened terminal", true, false, cx);
+                                }
+                            })))
+                            .child(self.icon_btn(
+                                "hdr-pin",
+                                if self.cfg.pinned_open { IconName::Pin } else { IconName::PinOff },
+                                if self.cfg.pinned_open { p.accent } else { p.text_dim },
+                                self.cfg.pinned_open,
+                                cx.listener(|this, _, _, cx| {
+                                    this.cfg.pinned_open = !this.cfg.pinned_open;
+                                    config::save(&this.cfg);
+                                    this.toast(if this.cfg.pinned_open { "Sidebar pinned open" } else { "Auto-collapse enabled" }, true, false, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(self.icon_btn(
+                                "hdr-close",
+                                match self.cfg.dock() {
+                                    DockMode::Left => IconName::ChevronLeft,
+                                    DockMode::Top => IconName::ChevronUp,
+                                    DockMode::Float => IconName::X,
+                                    DockMode::Right => IconName::ChevronRight,
+                                },
+                                p.text_dim,
+                                false,
+                                cx.listener(|this, _, window, cx| {
+                                    this.set_expanded(false, false, window, cx);
+                                }),
+                            )),
+                    ),
+            )
+            // Branch & Sync Strip
+            .when_some(self.git_status.as_ref(), |el, st| {
+                let branch = st.branch.clone();
+                let ab = match (st.ahead, st.behind) {
+                    (0, 0) => String::new(),
+                    (a, 0) => format!("↑{a}"),
+                    (0, b) => format!("↓{b}"),
+                    (a, b) => format!("↑{a} ↓{b}"),
+                };
+                let r_pull = st.repo_root.clone();
+                let r_push = st.repo_root.clone();
+                let r_fetch = st.repo_root.clone();
+                let br_push = st.branch.clone();
+                let set_up = self.cfg.default_push_set_upstream;
+
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .border_b_1()
+                        .border_color(p.border)
+                        .child(
+                            div()
+                                .id("branch-pill")
+                                .max_w(px(194.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(99.0))
+                                .bg(p.surface)
+                                .border_1()
+                                .border_color(p.border)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.surface_hover).border_color(p.border_strong))
+                                .active(|s| s.bg(p.surface_active))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.branch_popover = !this.branch_popover;
+                                    this.repo_popover = false;
+                                    let open = this.branch_popover;
+                                    this.rig.set_popover_open(open, this.motion_preset());
+                                    if open {
+                                        let r = this.repo_root.clone();
+                                        cx.spawn(async move |this, cx| {
+                                            let brs = cx.background_executor().spawn(async move { git::list_branches(&r) }).await;
+                                            let _ = this.update(cx, |v, cx| {
+                                                v.branches = brs;
+                                                cx.notify();
+                                            });
+                                        })
+                                        .detach();
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(vec_icon(IconName::GitBranch, 12.5, p.accent))
+                                .child(div().text_size(px(11.6)).font_weight(FontWeight::MEDIUM).text_color(p.text).truncate().child(branch))
+                                .when(!ab.is_empty(), |b| b.child(div().px(px(5.0)).rounded(px(99.0)).bg(p.accent_soft).text_size(px(10.0)).text_color(p.accent).child(ab))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(self.chip_btn("btn-pull", Some(IconName::ArrowDown), "Pull", false, false, cx.listener(move |this, _, _, cx| {
+                                    let r = r_pull.clone();
+                                    this.run_git_op(cx, move || git::pull(&r), true, false);
+                                })))
+                                .child(self.chip_btn("btn-push", Some(IconName::ArrowUp), "Push", true, false, cx.listener(move |this, _, _, cx| {
+                                    let (r, br) = (r_push.clone(), br_push.clone());
+                                    this.run_git_op(cx, move || git::push(&r, &br, set_up), true, false);
+                                })))
+                                .child(self.icon_btn("btn-fetch", IconName::RotateCcw, p.text_dim, false, cx.listener(move |this, _, _, cx| {
+                                    let r = r_fetch.clone();
+                                    this.run_git_op(cx, move || git::fetch(&r), false, false);
+                                }))),
+                        ),
+                )
+            })
+            // Apple-style Sliding Segmented Tab Control
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .border_b_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(tab_track_w))
+                            .h(px(30.0))
+                            .rounded(px(10.0))
+                            .bg(p.input_bg)
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .items_center()
+                            // Spring-animated sliding pill indicator!
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(2.0))
+                                    .bottom(px(2.0))
+                                    .left(px(indicator_left + 2.0))
+                                    .w(px(tab_slot_w - 4.0))
+                                    .rounded(px(8.0))
+                                    .bg(p.tab_pill_bg)
+                                    .border_1()
+                                    .border_color(p.accent_border),
+                            )
+                            .children([
+                                (Tab::Changes, "Changes"),
+                                (Tab::History, "History"),
+                                (Tab::Accounts, "Accounts"),
+                                (Tab::Settings, "Settings"),
+                            ].into_iter().map(|(tb, lbl)| {
+                                let active = self.tab == tb;
+                                div()
+                                    .id(ElementId::Name(format!("tab-{lbl}").into()))
+                                    .w(px(tab_slot_w))
+                                    .h_full()
+                                    .text_color(if active { p.accent } else { p.text_dim })
+                                    .text_size(px(11.3))
+                                    .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(5.0))
+                                    .cursor_pointer()
+                                    .hover(|s| if active { s } else { s.text_color(p.text) })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.switch_tab(tb, cx);
+                                    }))
+                                    .child(lbl)
+                                    .when(tb == Tab::Changes && total_changes > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(5.0))
+                                                .rounded(px(99.0))
+                                                .bg(p.accent)
+                                                .text_color(p.accent_fg)
+                                                .text_size(px(9.4))
+                                                .font_weight(FontWeight::BOLD)
+                                                .child(if total_changes > 99 { "99+".into() } else { total_changes.to_string() }),
+                                        )
+                                    })
+                                    .when(tb == Tab::Accounts && auth_warn, |el| {
+                                        el.child(div().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(p.warn))
+                                    })
+                            })),
+                    ),
+            )
+            // Active Tab Pane (240Hz spring crossfade + subtle directional glide)
+            .child({
+                let tf = tab_fade.clamp(0.0, 1.0);
+                let slide = (1.0 - tf) * 8.0 * self.rig.tab_dir;
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(slide))
+                            .w_full()
+                            .opacity(0.35 + 0.65 * tf)
+                            .flex()
+                            .flex_col()
+                            .child(match self.tab {
+                                Tab::Changes => self.render_changes_tab(commit_focused, cx),
+                                Tab::History => self.render_history_tab(cx),
+                                Tab::Accounts => self.render_accounts_tab(cx),
+                                Tab::Settings => self.render_settings_tab(cx),
+                            }),
+                    )
+            })
+            // Repo Switcher Popover (animated spring bloom!)
+            .when(self.repo_popover && pop_t > 0.02, |el| {
+                let y_off = 56.0 - 8.0 * (1.0 - pop_t.clamp(0.0, 1.0));
+                el.child(
+                    div()
+                        .absolute()
+                        .left(px(12.0))
+                        .right(px(12.0))
+                        .top(px(y_off))
+                        .opacity(pop_t.clamp(0.0, 1.0))
+                        .p(px(10.0))
+                        .rounded(px(15.0))
+                        .bg(p.popover_bg)
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .pb(px(4.0))
+                                .child(div().text_size(px(11.0)).font_weight(FontWeight::BOLD).text_color(p.text_dim).child("Repositories"))
+                                .child(self.chip_btn("auto-rf", Some(IconName::Sparkles), "Auto Track RF", true, false, cx.listener(|this, _, _, cx| {
+                                    this.cfg.track_rustyfiles = true;
+                                    this.cfg.locked_repo.clear();
+                                    config::save(&this.cfg);
+                                    this.repo_popover = false;
+                                    this.rig.set_popover_open(false, this.motion_preset());
+                                    this.toast("Tracking active RustyFiles folder", true, false, cx);
+                                    cx.notify();
+                                }))),
+                        )
+                        .children(self.recent_repos.iter().take(8).enumerate().map(|(i, r)| {
+                            let rp = r.path.clone();
+                            let active = r.path.eq_ignore_ascii_case(&self.repo_root);
+                            div()
+                                .id(ElementId::Name(format!("rp-{i}").into()))
+                                .px(px(9.0))
+                                .py(px(6.5))
+                                .rounded(px(9.0))
+                                .bg(if active { p.accent_soft } else { Hsla::from(rgba(0)) })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.surface_hover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cfg.locked_repo = rp.clone();
+                                    config::add_recent_repo(&mut this.cfg, &rp);
+                                    config::save(&this.cfg);
+                                    this.repo_root = rp.clone();
+                                    this.repo_popover = false;
+                                    this.rig.set_popover_open(false, this.motion_preset());
+                                    this.trigger_status_refresh(cx);
+                                    cx.notify();
+                                }))
+                                .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(if active { p.accent } else { p.text }).child(r.name.clone()))
+                                .child(div().text_size(px(10.0)).text_color(p.text_muted).truncate().child(r.path.clone()))
+                        })),
+                )
+            })
+            // Branch Switcher Popover (animated spring bloom!)
+            .when(self.branch_popover && pop_t > 0.02, |el| {
+                let y_off = 104.0 - 8.0 * (1.0 - pop_t.clamp(0.0, 1.0));
+                el.child(
+                    div()
+                        .absolute()
+                        .left(px(12.0))
+                        .right(px(12.0))
+                        .top(px(y_off))
+                        .opacity(pop_t.clamp(0.0, 1.0))
+                        .p(px(10.0))
+                        .rounded(px(15.0))
+                        .bg(p.popover_bg)
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(5.0))
+                                .child(div().flex_1().rounded(px(9.0)).border_1().border_color(p.border).bg(p.input_bg).child(Input::new(&self.branch_input).appearance(false)))
+                                .child(self.chip_btn("mk-br", Some(IconName::Plus), "Create", true, false, cx.listener(|this, _, _, cx| {
+                                    let name = this.branch_input.read(cx).value().to_string();
+                                    let r = this.repo_root.clone();
+                                    this.branch_popover = false;
+                                    this.rig.set_popover_open(false, this.motion_preset());
+                                    this.run_git_op(cx, move || git::checkout_branch(&r, &name, true), true, false);
+                                }))),
+                        )
+                        .children(self.branches.iter().take(12).enumerate().map(|(i, b)| {
+                            let bn = b.name.clone();
+                            let cur = b.current;
+                            div()
+                                .id(ElementId::Name(format!("br-{i}").into()))
+                                .px(px(9.0))
+                                .py(px(6.5))
+                                .rounded(px(9.0))
+                                .bg(if cur { p.accent_soft } else { Hsla::from(rgba(0)) })
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.surface_hover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.branch_popover = false;
+                                    this.rig.set_popover_open(false, this.motion_preset());
+                                    if !cur {
+                                        let (r, bn) = (this.repo_root.clone(), bn.clone());
+                                        this.run_git_op(cx, move || git::checkout_branch(&r, &bn, false), true, false);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(vec_icon(IconName::GitBranch, 12.0, if cur { p.accent } else { p.text_muted }))
+                                .child(div().text_size(px(12.0)).text_color(if cur { p.accent } else { p.text }).child(b.name.clone()))
+                        })),
+                )
+            })
+            // Animated Slide-Over Diff Viewer Drawer!
+            .when_some(self.diff.as_ref().filter(|_| diff_t > 0.01), |el, d| {
+                let d_path = d.path.clone();
+                let d_staged = d.staged;
+                let slide_x = (1.0 - diff_t.clamp(0.0, 1.0)) * 414.0;
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(slide_x))
+                        .w(px(414.0))
+                        .opacity(diff_t.clamp(0.0, 1.0))
+                        .rounded(px(22.0))
+                        .bg(p.popover_bg)
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .p(px(12.0))
+                                .border_b_1()
+                                .border_color(p.border)
+                                .child(self.icon_btn("diff-back", IconName::ChevronLeft, p.text, false, cx.listener(|this, _, _, cx| {
+                                    this.close_diff(cx);
+                                })))
+                                .child(div().flex_1().min_w_0().truncate().text_size(px(12.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(d.path.clone()))
+                                .child(self.chip_btn("diff-toggle-stage", Some(if d.staged { IconName::Minus } else { IconName::Plus }), if d.staged { "Unstage" } else { "Stage" }, true, false, cx.listener(move |this, _, _, cx| {
+                                    let (r, fp) = (this.repo_root.clone(), d_path.clone());
+                                    this.close_diff(cx);
+                                    this.run_git_op(cx, move || if d_staged { git::unstage_file(&r, &fp) } else { git::stage_file(&r, &fp) }, false, false);
+                                }))),
+                        )
+                        .child(
+                            div()
+                                .id("diff-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .py(px(8.0))
+                                .children(d.lines.iter().take(600).map(|ln| {
+                                    let (bg, fg) = if ln.starts_with("@@") {
+                                        (Hsla::from(rgba(0)), p.hunk)
+                                    } else if ln.starts_with("+++") || ln.starts_with("---") || ln.starts_with("diff ") || ln.starts_with("index ") {
+                                        (Hsla::from(rgba(0)), p.text_muted)
+                                    } else if ln.starts_with('+') {
+                                        (p.ok_bg, p.ok)
+                                    } else if ln.starts_with('-') {
+                                        (p.danger_bg, p.danger)
+                                    } else {
+                                        (Hsla::from(rgba(0)), p.text_dim)
+                                    };
+                                    div()
+                                        .px(px(12.0))
+                                        .py(px(1.5))
+                                        .bg(bg)
+                                        .text_color(fg)
+                                        .text_size(px(11.0))
+                                        .child(if ln.is_empty() { " ".to_string() } else { ln.clone() })
+                                })),
+                        ),
+                )
+            })
+            // Confirm Bar
+            .when_some(self.confirm.as_ref(), |el, (msg, act)| {
+                let act_yes = act.clone();
+                el.child(
+                    div()
+                        .absolute()
+                        .left(px(12.0))
+                        .right(px(12.0))
+                        .bottom(px(54.0))
+                        .p(px(10.0))
+                        .rounded(px(13.0))
+                        .bg(p.popover_bg)
+                        .border_1()
+                        .border_color(p.danger)
+                        .shadow_lg()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(div().flex_1().text_size(px(11.2)).text_color(p.text).child(msg.clone()))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(5.0))
+                                .child(self.chip_btn("cf-no", None, "Cancel", false, false, cx.listener(|this, _, _, cx| {
+                                    this.confirm = None;
+                                    cx.notify();
+                                })))
+                                .child(self.chip_btn("cf-yes", None, "Confirm", false, true, cx.listener(move |this, _, _, cx| {
+                                    this.confirm = None;
+                                    this.execute_confirm(act_yes.clone(), cx);
+                                }))),
+                        ),
+                )
+            })
+            // Celebratory 240 Hz Notification Banner (halo pulse + sparkle burst + progress bar!)
+            .when_some(self.toast.as_ref().filter(|_| toast_t > 0.02), |el, toast| {
+                let is_error = toast.kind == ToastKind::Error;
+                let is_celeb = matches!(toast.kind, ToastKind::Push | ToastKind::CleanTree | ToastKind::Commit);
+                let (tone, tone_bg, icon_name) = match toast.kind {
+                    ToastKind::Push => (p.ok, p.ok_bg, IconName::Rocket),
+                    ToastKind::CleanTree => (p.ok, p.ok_bg, IconName::Sparkles),
+                    ToastKind::Commit => (p.accent, p.accent_soft, IconName::GitCommitHorizontal),
+                    ToastKind::Success => (p.ok, p.ok_bg, IconName::CircleCheck),
+                    ToastKind::Info => (p.accent, p.accent_soft, IconName::Info),
+                    ToastKind::Error => (p.danger, p.danger_bg, IconName::CircleAlert),
+                };
+                let bot = 14.0 - 26.0 * (1.0 - toast_t.clamp(0.0, 1.18));
+                let elapsed = toast.started.elapsed().as_secs_f32();
+                let remain = (1.0 - (elapsed / toast.duration.as_secs_f32().max(0.5))).clamp(0.0, 1.0);
+                let bar_w = (388.0 * remain).max(0.0);
+
+                // Subtle 10-particle radial sparkle burst on Push / CleanTree / Commit
+                let burst_active = is_celeb && celeb_t > 0.01 && celeb_t < 0.99;
+                let ct = celeb_t.clamp(0.0, 1.0);
+                let burst_alpha = ((1.0 - ct) * 1.15).clamp(0.0, 1.0);
+                let halo_sz = 28.0 + 34.0 * ct;
+                let halo_alpha = ((1.0 - ct) * 0.55).clamp(0.0, 0.55);
+                let sparkle_colors = [p.ok, p.accent, p.warn, p.hunk, rgb(0xFFFFFF).into()];
+                let sparkle_dirs: [(f32, f32, f32); 10] = [
+                    (-1.0, -0.85, 42.0), (-0.55, -1.0, 50.0), (0.05, -1.0, 44.0), (0.65, -0.9, 54.0), (1.0, -0.55, 46.0),
+                    (0.95, 0.45, 38.0), (0.5, 0.85, 34.0), (-0.45, 0.85, 36.0), (-0.95, 0.35, 38.0), (-0.25, -0.95, 60.0),
+                ];
+
+                el.child(
+                    div()
+                        .id("toast-banner")
+                        .absolute()
+                        .left(px(12.0))
+                        .right(px(12.0))
+                        .bottom(px(bot))
+                        .opacity(toast_t.clamp(0.0, 1.0))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.rig.set_toast_visible(false, this.motion_preset());
+                            cx.notify();
+                        }))
+                        // Outer rounded card clips ONLY the countdown bar — sparkles fly freely outside!
+                        .child(
+                            div()
+                                .w_full()
+                                .rounded(px(15.0))
+                                .bg(p.popover_bg)
+                                .border_1()
+                                .border_color(tone)
+                                .shadow_lg()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(10.0))
+                                        .px(px(12.0))
+                                        .py(px(10.5))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(10.0))
+                                                // Animated icon badge with expanding pulse halo ring
+                                                .child(
+                                                    div()
+                                                        .relative()
+                                                        .w(px(30.0))
+                                                        .h(px(30.0))
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .when(burst_active, |b| {
+                                                            b.child(
+                                                                div()
+                                                                    .absolute()
+                                                                    .w(px(halo_sz))
+                                                                    .h(px(halo_sz))
+                                                                    .rounded(px(99.0))
+                                                                    .border_2()
+                                                                    .border_color(tone)
+                                                                    .opacity(halo_alpha),
+                                                            )
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .w(px(28.0))
+                                                                .h(px(28.0))
+                                                                .rounded(px(99.0))
+                                                                .bg(tone_bg)
+                                                                .border_1()
+                                                                .border_color(tone)
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .child(vec_icon(icon_name, 14.0, tone)),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(1.5))
+                                                        .child(div().text_size(px(11.8)).font_weight(FontWeight::SEMIBOLD).text_color(if is_error { p.danger } else { p.text }).truncate().child(toast.title.clone()))
+                                                        .when(!toast.subtitle.is_empty(), |col| {
+                                                            col.child(div().text_size(px(10.3)).text_color(p.text_dim).truncate().child(toast.subtitle.clone()))
+                                                        }),
+                                                ),
+                                        )
+                                        .when(toast.auth_error, |t| {
+                                            t.child(self.chip_btn("toast-auth", None, "Link GitHub →", true, false, cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.toast = None;
+                                                this.rig.set_toast_visible(false, this.motion_preset());
+                                                this.switch_tab(Tab::Accounts, cx);
+                                            })))
+                                        })
+                                        .when(!toast.auth_error, |t| {
+                                            t.child(vec_icon(IconName::X, 12.0, p.text_muted))
+                                        }),
+                                )
+                                // Bottom 2px auto-dismiss countdown progress bar
+                                .child(
+                                    div()
+                                        .w(px(bar_w))
+                                        .h(px(2.0))
+                                        .bg(tone)
+                                        .opacity(0.85),
+                                ),
+                        )
+                        // Celebratory radial sparkle particles floating freely ABOVE & around the banner!
+                        .when(burst_active, |banner| {
+                            banner.children(sparkle_dirs.iter().enumerate().map(|(i, (dx, dy, dist))| {
+                                let ease = 1.0 - (1.0 - ct) * (1.0 - ct);
+                                let gravity = 18.0 * ct * ct;
+                                let px_x = 27.0 + dx * dist * ease;
+                                let px_y = 26.0 + dy * dist * ease + gravity;
+                                let dot_sz = (5.0 - 2.4 * ct).max(2.0);
+                                div()
+                                    .absolute()
+                                    .left(px(px_x))
+                                    .top(px(px_y))
+                                    .w(px(dot_sz))
+                                    .h(px(dot_sz))
+                                    .rounded(px(99.0))
+                                    .opacity(burst_alpha)
+                                    .bg(sparkle_colors[i % sparkle_colors.len()])
+                            }))
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+impl Render for HyperGitView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = self.rig.now();
+        let was_island_moving = self.rig.island_moving();
+
+        let pull = self.rig.pill_pull.sample(now);
+        let orb_hov = self.rig.orb_hover.sample(now);
+        let w_raw = self.rig.width.sample(now);
+        let h_raw = self.rig.height.sample(now);
+        let c_t = self.rig.content.sample(now).clamp(0.0, 1.0);
+        let tab_x = self.rig.tab_index.sample(now);
+        let tab_fade = self.rig.tab_fade.sample(now);
+        let diff_t = self.rig.diff_drawer.sample(now);
+        let pop_t = self.rig.popover.sample(now);
+        let toast_t = self.rig.toast.sample(now);
+        let celeb_t = self.rig.celebrate.sample(now);
+        let flash_t = self.rig.pill_flash.sample(now).clamp(0.0, 1.0);
+
+        if diff_t <= 0.01 && !self.rig.diff_drawer.is_moving() && self.rig.diff_drawer.target() == 0.0 {
+            self.diff = None;
+        }
+        if toast_t <= 0.01 && !self.rig.toast.is_moving() && self.rig.toast.target() == 0.0 {
+            self.toast = None;
+        }
+
+        if was_island_moving && !self.rig.island_moving() {
+            if let Some(st) = self.anim_start.take() {
+                let ms = st.elapsed().as_secs_f32() * 1000.0;
+                let fps = if ms > 0.0 { self.anim_frames as f32 * 1000.0 / ms } else { 0.0 };
+                if let Some(dir) = dirs::config_dir() {
+                    let p = dir.join("hypergit").join("perf.log");
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+                        let _ = writeln!(f, "{}: {} frames in {:.1}ms = {:.1} FPS", if self.expanded { "expand" } else { "collapse" }, self.anim_frames, ms, fps);
+                    }
+                }
+            }
+            if !self.expanded && !self.clip_is_pill && !self.dragging {
+                self.clip_is_pill = true;
+                platform::set_island_clip_async(
+                    self.hwnd,
+                    self.cfg.dock(),
+                    false,
+                    self.orb_cx,
+                    self.orb_cy,
+                    self.cfg.pill_height_px,
+                    window.scale_factor(),
+                );
+            }
+        }
+
+        // Keep requesting 240Hz frames while springs animate OR while a toast countdown bar ticks
+        if self.rig.any_moving() || self.toast.is_some() {
+            self.anim_frames += 1;
+            window.request_animation_frame();
+        }
+
+        let p = self.palette.clone();
+        let vp = window.viewport_size();
+        let win_w = f32::from(vp.width).max(420.0);
+        let win_h = f32::from(vp.height).max(520.0);
+        let dock = self.cfg.dock();
+        let total = self.git_status.as_ref().map(|s| s.total_changes(self.cfg.show_untracked)).unwrap_or(0);
+        let commit_focused = self.commit_input.read(cx).focus_handle(cx).is_focused(window);
+        let status_dot = if flash_t > 0.15 { p.ok } else if self.busy { p.accent } else if total > 0 { p.warn } else { p.ok };
+
+        let mut root = div()
+            .key_context("HyperGit")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+                if this.confirm.is_some() {
+                    this.confirm = None;
+                } else if this.diff.is_some() {
+                    this.close_diff(cx);
+                } else if this.repo_popover || this.branch_popover {
+                    this.repo_popover = false;
+                    this.branch_popover = false;
+                    this.rig.set_popover_open(false, this.motion_preset());
+                } else if this.expanded {
+                    this.set_expanded(false, false, window, cx);
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &QuickCommit, _, cx| {
+                this.do_commit(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &QuickCommitPush, _, cx| {
+                this.do_commit(true, cx);
+            }))
+            .size_full()
+            .bg(Hsla::from(rgba(0)))
+            .relative();
+
+        if let Some(ref font) = p.font_family {
+            root = root.font_family(font.clone());
+        }
+
+        // ---- DRAGGING MODE: Compact Magnetic Orb with Live Edge-Snap Indicator ----
+        if self.dragging {
+            let snap = self.snap_hint;
+            let ring_col = if snap.is_some() { p.accent } else { p.border_strong };
+            return root.child(
+                div()
+                    .w(px(win_w))
+                    .h(px(win_h))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(62.0))
+                            .h(px(62.0))
+                            .rounded(px(99.0))
+                            .bg(p.popover_bg)
+                            .border_2()
+                            .border_color(ring_col)
+                            .shadow_lg()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(3.0))
+                            .when(snap == Some(DockMode::Left), |el| {
+                                el.child(div().absolute().left_0().top(px(14.0)).bottom(px(14.0)).w(px(4.0)).rounded_r(px(4.0)).bg(p.accent))
+                            })
+                            .when(snap == Some(DockMode::Right), |el| {
+                                el.child(div().absolute().right_0().top(px(14.0)).bottom(px(14.0)).w(px(4.0)).rounded_l(px(4.0)).bg(p.accent))
+                            })
+                            .when(snap == Some(DockMode::Top), |el| {
+                                el.child(div().absolute().top_0().left(px(14.0)).right(px(14.0)).h(px(4.0)).rounded_b(px(4.0)).bg(p.accent))
+                            })
+                            .child(vec_icon(
+                                match snap {
+                                    Some(DockMode::Left) => IconName::PanelLeft,
+                                    Some(DockMode::Right) => IconName::PanelRight,
+                                    Some(DockMode::Top) => IconName::PanelTop,
+                                    _ => IconName::Move,
+                                },
+                                18.0,
+                                if snap.is_some() { p.accent } else { p.text },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(8.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if snap.is_some() { p.accent } else { p.text_muted })
+                                    .child(match snap {
+                                        Some(DockMode::Left) => "SNAP L",
+                                        Some(DockMode::Right) => "SNAP R",
+                                        Some(DockMode::Top) => "TOP",
+                                        _ => "FLOAT",
+                                    }),
+                            ),
+                    ),
+            );
+        }
+
+        // ---- RESTING / MORPHING ISLAND GEOMETRY FOR ALL 4 DOCK MODES ----
+        let target_w = 414.0_f32;
+        let target_h = win_h - 32.0;
+        let w_clamped = w_raw.clamp(0.0, 1.0);
+        let h_clamped = h_raw.clamp(0.0, 1.0);
+
+        let (pill_w, pill_h, pill_rad) = match dock {
+            DockMode::Right | DockMode::Left => (
+                24.0 + 10.0 * pull.clamp(0.0, 1.15),
+                self.cfg.pill_height_px + 10.0 * pull.clamp(0.0, 1.15),
+                17.0,
+            ),
+            DockMode::Top => (
+                174.0 + 14.0 * pull.clamp(0.0, 1.15),
+                32.0 + 6.0 * pull.clamp(0.0, 1.15),
+                16.0,
+            ),
+            DockMode::Float => {
+                let d = 56.0 + 5.0 * orb_hov.clamp(0.0, 1.1);
+                (d, d, d * 0.5)
+            }
+        };
+
+        let cur_w = (pill_w + (target_w - pill_w) * w_raw).clamp(22.0, 438.0);
+        let cur_h = (pill_h + (target_h - pill_h) * h_raw).clamp(30.0, win_h - 10.0);
+        let radius = pill_rad + (22.0 - pill_rad) * w_clamped;
+
+        // Compute capsule position inside the HWND so collapsed pill sits EXACTLY at `(orb_cx, orb_cy)`
+        // and morphs smoothly into the expanded panel with 0px gap on Right / Left / Top edges!
+        let (cap_left, cap_top) = match dock {
+            DockMode::Right => {
+                let right_gap = 12.0 * w_clamped;
+                let left = win_w - right_gap - cur_w;
+                let cy_rest = self.orb_cy.clamp(pill_h * 0.5 + 4.0, win_h - pill_h * 0.5 - 4.0);
+                let cy = cy_rest + ((win_h * 0.5) - cy_rest) * h_clamped;
+                (left, (cy - cur_h * 0.5).clamp(2.0, (win_h - cur_h - 2.0).max(2.0)))
+            }
+            DockMode::Left => {
+                let left_gap = 12.0 * w_clamped;
+                let cy_rest = self.orb_cy.clamp(pill_h * 0.5 + 4.0, win_h - pill_h * 0.5 - 4.0);
+                let cy = cy_rest + ((win_h * 0.5) - cy_rest) * h_clamped;
+                (left_gap, (cy - cur_h * 0.5).clamp(2.0, (win_h - cur_h - 2.0).max(2.0)))
+            }
+            DockMode::Top => {
+                let top_gap = 12.0 * w_clamped;
+                let cx_rest = self.orb_cx.clamp(pill_w * 0.5 + 4.0, win_w - pill_w * 0.5 - 4.0);
+                let cx = cx_rest + ((win_w * 0.5) - cx_rest) * w_clamped;
+                ((cx - cur_w * 0.5).clamp(2.0, (win_w - cur_w - 2.0).max(2.0)), top_gap)
+            }
+            DockMode::Float => {
+                let cx_rest = self.orb_cx.clamp(pill_w * 0.5 + 4.0, win_w - pill_w * 0.5 - 4.0);
+                let cy_rest = self.orb_cy.clamp(pill_h * 0.5 + 4.0, win_h - pill_h * 0.5 - 4.0);
+                let cx = cx_rest + ((win_w * 0.5) - cx_rest) * w_clamped;
+                let cy = cy_rest + ((win_h * 0.5) - cy_rest) * h_clamped;
+                ((cx - cur_w * 0.5).clamp(2.0, (win_w - cur_w - 2.0).max(2.0)), (cy - cur_h * 0.5).clamp(2.0, (win_h - cur_h - 2.0).max(2.0)))
+            }
+        };
+
+        let bloom_gate = ((w_raw - 0.34) / 0.56).clamp(0.0, 1.0);
+        let content_alpha = (bloom_gate * c_t).clamp(0.0, 1.0);
+        let panel_slide_x = match dock {
+            DockMode::Left => 12.0 * (1.0 - content_alpha),
+            DockMode::Right => -12.0 * (1.0 - content_alpha),
+            _ => 0.0,
+        };
+        let pill_border = if w_clamped < 0.3 && flash_t > 0.1 {
+            p.ok
+        } else if w_clamped > 0.3 {
+            p.border_strong
+        } else if dock == DockMode::Float && orb_hov > 0.2 {
+            p.accent
+        } else {
+            p.accent_border
+        };
+
+        let mut capsule = div()
+            .absolute()
+            .left(px(cap_left))
+            .top(px(cap_top))
+            .w(px(cur_w))
+            .h(px(cur_h))
+            .bg(if w_clamped > 0.08 { p.panel_bg } else { p.pill_bg })
+            .border_1()
+            .border_color(pill_border)
+            .overflow_hidden()
+            .when(w_clamped > 0.25 || dock == DockMode::Float, |el| el.shadow_lg());
+
+        // Crisp flush corner rounding matching each dock edge (0px flat edge glued to screen!)
+        capsule = match dock {
+            DockMode::Right => capsule
+                .rounded_l(px(radius))
+                .when(w_clamped > 0.05, |el| el.rounded_r(px(radius)))
+                .when(w_clamped < 0.05, |el| el.border_r_0()),
+            DockMode::Left => capsule
+                .rounded_r(px(radius))
+                .when(w_clamped > 0.05, |el| el.rounded_l(px(radius)))
+                .when(w_clamped < 0.05, |el| el.border_l_0()),
+            DockMode::Top => capsule
+                .rounded_b(px(radius))
+                .when(w_clamped > 0.05, |el| el.rounded_t(px(radius)))
+                .when(w_clamped < 0.05, |el| el.border_t_0()),
+            DockMode::Float => capsule.rounded(px(radius)),
+        };
+
+        root.child(
+            capsule
+                // Collapsed Island Content (adapts cleanly to Vertical Pill, Top Dynamic Island Notch, or Floating Circle!)
+                .when(w_clamped < 0.24, |el| {
+                    let pill_alpha = (1.0 - (w_clamped / 0.24)).clamp(0.0, 1.0);
+                    let bar_thick = 2.8 + 1.4 * pull.clamp(0.0, 1.0);
+                    let repo_short = self
+                        .git_status
+                        .as_ref()
+                        .map(|s| s.repo_name.clone())
+                        .unwrap_or_else(|| "HyperGit".into());
+
+                    el.child(
+                        div()
+                            .id("pill-click")
+                            .size_full()
+                            .opacity(pill_alpha)
+                            .relative()
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| {
+                                this.drag_armed = Some(platform::cursor_pos());
+                            }))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if Instant::now() >= this.suppress_click_until {
+                                    this.set_expanded(true, true, window, cx);
+                                }
+                            }))
+                            // Right edge vertical pill
+                            .when(dock == DockMode::Right, |c| {
+                                c.flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .right_0()
+                                            .top(px(24.0 - 6.0 * pull.clamp(0.0, 1.0)))
+                                            .bottom(px(24.0 - 6.0 * pull.clamp(0.0, 1.0)))
+                                            .w(px(bar_thick))
+                                            .rounded_l(px(3.0))
+                                            .bg(if flash_t > 0.1 { p.ok } else { p.accent }),
+                                    )
+                                    .child(vec_icon(IconName::GitBranch, 13.0, p.text))
+                                    .when(total > 0, |b| {
+                                        b.child(
+                                            div()
+                                                .px(px(4.5))
+                                                .py(px(0.5))
+                                                .rounded(px(99.0))
+                                                .bg(p.accent)
+                                                .text_color(p.accent_fg)
+                                                .text_size(px(9.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .child(if total > 99 { "99".into() } else { total.to_string() }),
+                                        )
+                                    })
+                                    .child(div().w(px(5.5)).h(px(5.5)).rounded(px(99.0)).bg(status_dot))
+                            })
+                            // Left edge vertical pill
+                            .when(dock == DockMode::Left, |c| {
+                                c.flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .top(px(24.0 - 6.0 * pull.clamp(0.0, 1.0)))
+                                            .bottom(px(24.0 - 6.0 * pull.clamp(0.0, 1.0)))
+                                            .w(px(bar_thick))
+                                            .rounded_r(px(3.0))
+                                            .bg(if flash_t > 0.1 { p.ok } else { p.accent }),
+                                    )
+                                    .child(vec_icon(IconName::GitBranch, 13.0, p.text))
+                                    .when(total > 0, |b| {
+                                        b.child(
+                                            div()
+                                                .px(px(4.5))
+                                                .py(px(0.5))
+                                                .rounded(px(99.0))
+                                                .bg(p.accent)
+                                                .text_color(p.accent_fg)
+                                                .text_size(px(9.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .child(if total > 99 { "99".into() } else { total.to_string() }),
+                                        )
+                                    })
+                                    .child(div().w(px(5.5)).h(px(5.5)).rounded(px(99.0)).bg(status_dot))
+                            })
+                            // Top edge horizontal Apple Dynamic Island pill!
+                            .when(dock == DockMode::Top, |c| {
+                                c.flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(14.0))
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left(px(32.0 - 8.0 * pull.clamp(0.0, 1.0)))
+                                            .right(px(32.0 - 8.0 * pull.clamp(0.0, 1.0)))
+                                            .h(px(2.8))
+                                            .rounded_b(px(3.0))
+                                            .bg(if flash_t > 0.1 { p.ok } else { p.accent }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .min_w_0()
+                                            .child(vec_icon(IconName::GitBranch, 12.5, p.accent))
+                                            .child(div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).truncate().child(repo_short)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .when(total > 0, |b| {
+                                                b.child(
+                                                    div()
+                                                        .px(px(5.0))
+                                                        .py(px(0.5))
+                                                        .rounded(px(99.0))
+                                                        .bg(p.accent)
+                                                        .text_color(p.accent_fg)
+                                                        .text_size(px(9.2))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .child(if total > 99 { "99+".into() } else { total.to_string() }),
+                                                )
+                                            })
+                                            .child(div().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(status_dot)),
+                                    )
+                            })
+                            // Floating mini circle orb (perfect for ultrawide / 4K monitors!)
+                            .when(dock == DockMode::Float, |c| {
+                                c.flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(vec_icon(IconName::GitBranch, 18.0, if flash_t > 0.1 { p.ok } else { p.text }))
+                                            .when(total > 0, |b| {
+                                                b.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(-8.0))
+                                                        .right(px(-10.0))
+                                                        .px(px(4.5))
+                                                        .py(px(0.5))
+                                                        .rounded(px(99.0))
+                                                        .bg(p.accent)
+                                                        .text_color(p.accent_fg)
+                                                        .text_size(px(8.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .child(if total > 99 { "99".into() } else { total.to_string() }),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .bottom(px(-8.0))
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded(px(99.0))
+                                                    .bg(status_dot),
+                                            ),
+                                    )
+                            }),
+                    )
+                })
+                // Fixed-size inner panel (ZERO layout recalculation during 240Hz spring morph!)
+                .when(content_alpha > 0.015, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(px((cur_w - target_w) * 0.5 + panel_slide_x))
+                            .top(px((cur_h - target_h) * 0.5))
+                            .w(px(target_w))
+                            .h(px(target_h))
+                            .child(self.render_panel(content_alpha, tab_x, tab_fade, diff_t, pop_t, toast_t, celeb_t, commit_focused, cx)),
+                    )
+                }),
+        )
+    }
+}

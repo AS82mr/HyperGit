@@ -1,0 +1,23 @@
+# Build artifacts
+hypergit-rs/target/
+**/target/
+dist/
+*.exe
+*.zip
+*.sha256
+SHA256SUMS.txt
+
+# Logs / caches / OS noise
+__pycache__/
+*.pyc
+*.pyo
+*.log
+.DS_Store
+Thumbs.db
+
+# Superseded local Python/WebView2 prototype (kept locally only)
+app.py
+launch.pyw
+requirements.txt
+hypergit/
+ui/

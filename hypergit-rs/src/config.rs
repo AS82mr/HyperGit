@@ -1,0 +1,138 @@
+use std::fs;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockMode {
+    Right,
+    Left,
+    Top,
+    Float,
+}
+
+impl DockMode {
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "left" => Self::Left,
+            "top" => Self::Top,
+            "float" => Self::Float,
+            _ => Self::Right,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Right => "right",
+            Self::Left => "left",
+            Self::Top => "top",
+            Self::Float => "float",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub track_rustyfiles: bool,
+    pub pinned_open: bool,
+    pub locked_repo: String,
+    pub dock_mode: String,             // "right" | "left" | "top" | "float"
+    pub dock_pos_frac: f32,            // 0.0..=1.0 along docked edge
+    pub float_x: i32,                  // screen X center for floating circle (-999999 = unset)
+    pub float_y: i32,                  // screen Y center for floating circle (-999999 = unset)
+    pub sync_rustyfiles_theme: bool,
+    pub sync_rustyfiles_font: bool,
+    pub rustyfiles_theme_pick: String, // "auto" | "none" | folder name in %APPDATA%\rustyfiles\themes
+    pub theme_override: String,        // "auto" | "dark" | "light"
+    pub glass_style: String,           // "obsidian" | "frosted" | "tinted"
+    pub motion_preset: String,         // "dynamic" | "snappy" | "reduced"
+    pub hover_dwell_ms: u64,
+    pub collapse_delay_ms: u64,
+    pub edge_hotzone_px: f32,
+    pub pill_height_px: f32,
+    pub auto_refresh_sec: f32,
+    pub default_push_set_upstream: bool,
+    pub show_untracked: bool,
+    pub confirm_discard: bool,
+    pub recent_repos: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            track_rustyfiles: true,
+            pinned_open: false,
+            locked_repo: String::new(),
+            dock_mode: "right".into(),
+            dock_pos_frac: 0.5,
+            float_x: -999999,
+            float_y: -999999,
+            sync_rustyfiles_theme: true,
+            sync_rustyfiles_font: false,
+            rustyfiles_theme_pick: "auto".into(),
+            theme_override: "auto".into(),
+            glass_style: "obsidian".into(),
+            motion_preset: "dynamic".into(),
+            hover_dwell_ms: 25,
+            collapse_delay_ms: 340,
+            edge_hotzone_px: 18.0,
+            pill_height_px: 138.0,
+            auto_refresh_sec: 2.0,
+            default_push_set_upstream: true,
+            show_untracked: true,
+            confirm_discard: true,
+            recent_repos: Vec::new(),
+        }
+    }
+}
+
+impl Config {
+    pub fn dock(&self) -> DockMode {
+        DockMode::from_str(&self.dock_mode)
+    }
+}
+
+pub fn config_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("hypergit")
+        .join("config.json")
+}
+
+pub fn load() -> Config {
+    let p = config_path();
+    if let Ok(raw) = fs::read_to_string(&p) {
+        if let Ok(mut cfg) = serde_json::from_str::<Config>(&raw) {
+            if cfg.hover_dwell_ms >= 60 {
+                cfg.hover_dwell_ms = 25;
+            }
+            return cfg;
+        }
+    }
+    Config::default()
+}
+
+pub fn save(cfg: &Config) {
+    let p = config_path();
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(cfg) {
+        let tmp = p.with_extension("json.tmp");
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(&tmp, &p);
+        }
+    }
+}
+
+pub fn add_recent_repo(cfg: &mut Config, repo: &str) {
+    let trimmed = repo.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let norm = trimmed.to_ascii_lowercase();
+    cfg.recent_repos.retain(|p| p.to_ascii_lowercase() != norm);
+    cfg.recent_repos.insert(0, trimmed.to_string());
+    cfg.recent_repos.truncate(20);
+}
