@@ -42,7 +42,7 @@ Runs completely standalone alongside RustyFiles — zero fork needed — docking
 
 ## Install (Prebuilt Binary)
 
-1. Download **`HyperGit-v0.5.0-windows-x64.zip`** (or `hypergit.exe`) from the [Releases](https://github.com/AS82mr/HyperGit/releases) page.
+1. Download **`hypergit-0.5.1-x64.zip`** (or `hypergit.exe`) from the [Releases](https://github.com/AS82mr/HyperGit/releases) page.
 2. Verify the SHA-256 checksum against `SHA256SUMS.txt` if desired.
 3. Run `hypergit.exe` (single-instance, ~36 MB RAM, zero console window).
 4. Optional launch flags:

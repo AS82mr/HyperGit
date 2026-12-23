@@ -874,7 +874,7 @@ impl HyperGitView {
                 self.run_git_op(cx, move || git::undo_last_commit(&root), true, false);
             }
             ConfirmAction::LogoutAccount(acct) => {
-                self.run_git_op(cx, move || auth::logout(&acct), false, true);
+                self.run_git_op(cx, move || auth::logout(&acct, &root), false, true);
             }
             ConfirmAction::ArchivePlaintext => {
                 self.run_git_op(cx, auth::archive_plaintext_credentials, false, true);
@@ -2335,7 +2335,7 @@ impl HyperGitView {
                                     .items_center()
                                     .justify_between()
                                     .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("HyperGit Native GPUI"))
-                                    .child(div().text_size(px(10.5)).text_color(p.text_muted).child("v0.5.0 · DX11 · 240Hz")),
+                                    .child(div().text_size(px(10.5)).text_color(p.text_muted).child("v0.5.1 · DX11 · 240Hz")),
                             )
                             .child(div().text_size(px(10.8)).text_color(p.text_dim).child("Toggle anytime with Ctrl+Alt+G. Rendered natively on rf-gpui DirectX 11."))
                             .child(

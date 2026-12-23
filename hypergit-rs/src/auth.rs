@@ -92,11 +92,14 @@ pub fn get_status(repo_root: &str) -> AuthStatus {
         }
         if let Ok(o) = run_gcm(&gcm, &["github", "list"], false, None) {
             if o.status.success() {
-                st.accounts = String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .map(|l| l.trim().to_string())
-                    .filter(|l| !l.is_empty())
-                    .collect();
+                let mut seen = Vec::<String>::new();
+                for line in String::from_utf8_lossy(&o.stdout).lines() {
+                    let acct = line.trim();
+                    if !acct.is_empty() && !seen.iter().any(|s| s.eq_ignore_ascii_case(acct)) {
+                        seen.push(acct.to_string());
+                    }
+                }
+                st.accounts = seen;
             }
         }
     }
@@ -199,14 +202,144 @@ pub fn save_pat(user: &str, token: &str) -> OpResult {
     }
 }
 
-pub fn logout(account: &str) -> OpResult {
+/// Surgically delete duplicate Windows Credential Manager entries for a single GitHub account.
+/// GCM can hold BOTH `git:https://github.com` (legacy/un-usernamed) AND
+/// `git:https://<account>@github.com` for the same user, which previously made
+/// `gcm github logout <account>` require two clicks to fully unlink.
+#[cfg(windows)]
+fn delete_github_vault_entries(account: &str) {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::Security::Credentials::{
+        CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredEnumerateW, CredFree,
+    };
+    use windows::core::PCWSTR;
+
+    let acct_low = account.trim().to_ascii_lowercase();
+    if acct_low.is_empty() {
+        return;
+    }
+    let usernamed_target = format!("git:https://{acct_low}@github.com");
+
+    unsafe {
+        let mut count = 0u32;
+        let mut creds_ptr: *mut *mut CREDENTIALW = std::ptr::null_mut();
+        if CredEnumerateW(None, Default::default(), &mut count, &mut creds_ptr).is_err() || creds_ptr.is_null() {
+            return;
+        }
+        let slice = std::slice::from_raw_parts(creds_ptr, count as usize);
+        let mut to_delete: Vec<Vec<u16>> = Vec::new();
+        for &entry_ptr in slice {
+            if entry_ptr.is_null() {
+                continue;
+            }
+            let entry = &*entry_ptr;
+            if entry.Type != CRED_TYPE_GENERIC || entry.TargetName.is_null() {
+                continue;
+            }
+            let target = wide_ptr_to_string(entry.TargetName.0);
+            let target_low = target.trim().to_ascii_lowercase();
+            let user_low = if entry.UserName.is_null() {
+                String::new()
+            } else {
+                wide_ptr_to_string(entry.UserName.0).trim().to_ascii_lowercase()
+            };
+            let match_usernamed = target_low == usernamed_target || target_low.starts_with(&format!("{usernamed_target}/"));
+            let match_legacy_same_user =
+                (target_low == "git:https://github.com" || target_low.starts_with("git:https://github.com/"))
+                    && user_low == acct_low;
+            if match_usernamed || match_legacy_same_user {
+                let mut w: Vec<u16> = target.encode_utf16().collect();
+                w.push(0);
+                to_delete.push(w);
+            }
+        }
+        CredFree(creds_ptr as *const _);
+
+        for wtarget in to_delete {
+            let _ = CredDeleteW(PCWSTR(wtarget.as_ptr()), CRED_TYPE_GENERIC, None);
+        }
+    }
+
+    unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
+        let mut len = 0usize;
+        while unsafe { *ptr.add(len) } != 0 {
+            len += 1;
+        }
+        OsString::from_wide(unsafe { std::slice::from_raw_parts(ptr, len) })
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+#[cfg(not(windows))]
+fn delete_github_vault_entries(_account: &str) {}
+
+fn unset_matching_binding(account: &str, local: bool, repo_root: &str) {
+    let scope = if local { "--local" } else { "--global" };
+    let cwd = if local { Some(repo_root) } else { None };
+    if local && repo_root.is_empty() {
+        return;
+    }
+    if let Ok(out) = run_git(&["config", scope, "credential.https://github.com.username"], cwd) {
+        if out.status.success() {
+            let cur = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if cur.eq_ignore_ascii_case(account) {
+                let _ = run_git(&["config", scope, "--unset-all", "credential.https://github.com.username"], cwd);
+            }
+        }
+    }
+}
+
+pub fn logout(account: &str, repo_root: &str) -> OpResult {
+    let acct = account.trim();
+    if acct.is_empty() {
+        return OpResult::err("Missing account name.", false);
+    }
     let Some(gcm) = find_gcm() else {
         return OpResult::err("Git Credential Manager not found.", false);
     };
-    match run_gcm(&gcm, &["github", "logout", account], false, None) {
-        Ok(o) if o.status.success() => OpResult::ok(format!("Removed @{account} from vault.")),
-        Ok(o) => OpResult::err(String::from_utf8_lossy(&o.stderr).trim(), false),
-        Err(e) => OpResult::err(e.to_string(), false),
+
+    // 1. Run GCM logout in a bounded loop (GCM removes only one matching vault target per call).
+    for _ in 0..3 {
+        let _ = run_gcm(&gcm, &["github", "logout", acct], false, None);
+        let still_listed = run_gcm(&gcm, &["github", "list"], false, None)
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .any(|l| l.trim().eq_ignore_ascii_case(acct))
+            })
+            .unwrap_or(false);
+        if !still_listed {
+            break;
+        }
+    }
+
+    // 2. Surgically sweep any leftover duplicate Windows Credential Manager entry for this exact user
+    //    (e.g., both `git:https://github.com` and `git:https://<user>@github.com`).
+    delete_github_vault_entries(acct);
+
+    // 3. Clear stale default / repo username bindings that pointed to the removed account.
+    unset_matching_binding(acct, false, "");
+    unset_matching_binding(acct, true, repo_root);
+
+    // 4. Verify the account is actually gone before reporting success.
+    let remaining = run_gcm(&gcm, &["github", "list"], false, None)
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|l| l.trim().eq_ignore_ascii_case(acct))
+        })
+        .unwrap_or(false);
+
+    if remaining {
+        OpResult::err(format!("@{acct} is still present in Credential Manager. Check Windows Credential Manager."), false)
+    } else {
+        OpResult::ok(format!("Removed @{acct} completely from vault."))
     }
 }
 
