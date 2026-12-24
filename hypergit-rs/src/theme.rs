@@ -183,8 +183,8 @@ fn builtin_themes(dark: bool) -> Vec<ThemeEntry> {
             id: "builtin:pitch".into(),
             label: "Pitch Black".into(),
             source: ThemeSource::BuiltIn,
-            bg_hex: if dark { 0x040406 } else { 0xEEF0F4 },
-            accent_hex: if dark { 0xE8ECF4 } else { 0x111827 },
+            bg_hex: if dark { 0x050507 } else { 0xFAF8F2 },
+            accent_hex: if dark { 0xFACC15 } else { 0xCA8A04 },
         },
         ThemeEntry {
             id: "builtin:midnight".into(),
@@ -272,6 +272,199 @@ fn slugify(name: &str) -> String {
     out.trim_matches('-').chars().take(40).collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CustomThemeDraft {
+    pub accent: u32,
+    pub window_bg: u32,
+    pub card_bg: u32,
+    pub input_bg: u32,
+    pub text: u32,
+    pub border: u32,
+}
+
+impl Default for CustomThemeDraft {
+    fn default() -> Self {
+        Self::harmonize(0xFACC15, 0x0A0B0F)
+    }
+}
+
+impl CustomThemeDraft {
+    pub fn harmonize(accent: u32, window_bg: u32) -> Self {
+        let light = luminance(window_bg) > 150.0;
+        let card_bg = if light {
+            blend_rgb(window_bg, 0xFFFFFF, 0.85)
+        } else {
+            blend_rgb(window_bg, 0xFFFFFF, 0.06)
+        };
+        let input_bg = if light {
+            blend_rgb(window_bg, 0x0F172A, 0.06)
+        } else {
+            blend_rgb(window_bg, 0x000000, 0.25)
+        };
+        let text = if light { 0x0F172A } else { 0xF2F5FA };
+        let border = if light {
+            blend_rgb(window_bg, 0x0F172A, 0.16)
+        } else {
+            blend_rgb(window_bg, accent, 0.18)
+        };
+        Self { accent, window_bg, card_bg, input_bg, text, border }
+    }
+
+    pub fn token(&self, idx: usize) -> u32 {
+        match idx {
+            0 => self.accent,
+            1 => self.window_bg,
+            2 => self.card_bg,
+            3 => self.input_bg,
+            4 => self.text,
+            _ => self.border,
+        }
+    }
+
+    pub fn set_token(&mut self, idx: usize, rgb24: u32) {
+        match idx {
+            0 => self.accent = rgb24,
+            1 => self.window_bg = rgb24,
+            2 => self.card_bg = rgb24,
+            3 => self.input_bg = rgb24,
+            4 => self.text = rgb24,
+            _ => self.border = rgb24,
+        }
+    }
+}
+
+pub fn hsv_to_rgb(h_deg: f32, s: f32, v: f32) -> u32 {
+    let h = h_deg.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - (((h / 60.0) % 2.0) - 1.0).abs());
+    let m = v - c;
+    let (rp, gp, bp) = if h < 60.0 {
+        (c, x, 0.0)
+    } else if h < 120.0 {
+        (x, c, 0.0)
+    } else if h < 180.0 {
+        (0.0, c, x)
+    } else if h < 240.0 {
+        (0.0, x, c)
+    } else if h < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    let r = ((rp + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    let g = ((gp + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    let b = ((bp + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    (r << 16) | (g << 8) | b
+}
+
+pub fn rgb_to_hsv(rgb24: u32) -> (f32, f32, f32) {
+    let r = ((rgb24 >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((rgb24 >> 8) & 0xFF) as f32 / 255.0;
+    let b = (rgb24 & 0xFF) as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d < 1e-5 {
+        0.0
+    } else if (max - r).abs() < 1e-5 {
+        60.0 * (((g - b) / d).rem_euclid(6.0))
+    } else if (max - g).abs() < 1e-5 {
+        60.0 * (((b - r) / d) + 2.0)
+    } else {
+        60.0 * (((r - g) / d) + 4.0)
+    };
+    let s = if max < 1e-5 { 0.0 } else { d / max };
+    (h, s, max)
+}
+
+pub fn save_custom_theme_full(name: &str, draft: &CustomThemeDraft) -> Result<String, String> {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        return Err("Enter a theme name first.".into());
+    }
+    let slug = slugify(trimmed_name);
+    if slug.is_empty() {
+        return Err("Theme name needs letters or numbers.".into());
+    }
+    let is_light = luminance(draft.window_bg) > 150.0;
+    let (d_bg, d_card, d_inp, d_txt, d_bdr, l_bg, l_card, l_inp, l_txt, l_bdr) = if is_light {
+        let dg = blend_rgb(0x0D1118, draft.accent, 0.08);
+        (
+            dg,
+            blend_rgb(dg, 0xFFFFFF, 0.06),
+            blend_rgb(dg, 0x000000, 0.22),
+            0xF2F5FA,
+            blend_rgb(dg, draft.accent, 0.18),
+            draft.window_bg,
+            draft.card_bg,
+            draft.input_bg,
+            draft.text,
+            draft.border,
+        )
+    } else {
+        let lg = blend_rgb(0xF3F6FB, draft.accent, 0.06);
+        (
+            draft.window_bg,
+            draft.card_bg,
+            draft.input_bg,
+            draft.text,
+            draft.border,
+            lg,
+            blend_rgb(lg, 0xFFFFFF, 0.85),
+            blend_rgb(lg, 0x0F172A, 0.05),
+            0x0F172A,
+            blend_rgb(lg, 0x0F172A, 0.14),
+        )
+    };
+    let acc = draft.accent;
+    let acc_text = if luminance(acc) > 138.0 { "#081016" } else { "#FFFFFF" };
+    let d_hover = blend_rgb(d_card, 0xFFFFFF, 0.08);
+    let l_hover = blend_rgb(l_card, 0x0F172A, 0.07);
+    let toml_body = format!(
+        "# Custom HyperGit theme: {trimmed_name}\n\
+         # Edit directly or share this folder inside %APPDATA%\\hypergit\\themes\n\n\
+         [dark]\n\
+         window_bg = \"#{d_bg:06X}\"\n\
+         content_bg = \"#{d_inp:06X}\"\n\
+         card_bg = \"#{d_card:06X}\"\n\
+         tile_hover = \"#{d_hover:06X}\"\n\
+         border = \"#{d_bdr:06X}66\"\n\
+         text = \"#{d_txt:06X}\"\n\
+         text_secondary = \"#{d_txt:06X}BA\"\n\
+         text_tertiary = \"#{d_txt:06X}82\"\n\
+         accent = \"#{acc:06X}\"\n\
+         accent_text = \"{acc_text}\"\n\
+         hover = \"#FFFFFF1A\"\n\
+         pressed = \"#FFFFFF28\"\n\
+         selection = \"#{acc:06X}34\"\n\
+         selection_border = \"#{acc:06X}\"\n\
+         danger = \"#F87171\"\n\n\
+         [light]\n\
+         window_bg = \"#{l_bg:06X}\"\n\
+         content_bg = \"#{l_inp:06X}\"\n\
+         card_bg = \"#{l_card:06X}\"\n\
+         tile_hover = \"#{l_hover:06X}\"\n\
+         border = \"#{l_bdr:06X}55\"\n\
+         text = \"#{l_txt:06X}\"\n\
+         text_secondary = \"#{l_txt:06X}B8\"\n\
+         text_tertiary = \"#{l_txt:06X}7A\"\n\
+         accent = \"#{acc:06X}\"\n\
+         accent_text = \"{acc_text}\"\n\
+         hover = \"#0F172A14\"\n\
+         pressed = \"#0F172A22\"\n\
+         selection = \"#{acc:06X}24\"\n\
+         selection_border = \"#{acc:06X}\"\n\
+         danger = \"#DC2626\"\n"
+    );
+    let folder = ensure_themes_dir().join(&slug);
+    fs::create_dir_all(&folder).map_err(|e| format!("Could not create theme folder: {e}"))?;
+    fs::write(folder.join("theme.toml"), toml_body).map_err(|e| format!("Could not write theme.toml: {e}"))?;
+    Ok(format!("custom:{slug}"))
+}
+
+#[allow(dead_code)]
 pub fn save_custom_theme(name: &str, accent_hex: &str, bg_hex: &str) -> Result<String, String> {
     let trimmed_name = name.trim();
     if trimmed_name.is_empty() {
@@ -413,12 +606,14 @@ fn resolve_theme_tokens(id: &str, dark: bool) -> (String, CustomThemeTokens) {
             return (
                 "Pitch Black".to_string(),
                 CustomThemeTokens {
-                    window_bg: Some(if dark { 0x040406 } else { 0xEEF0F4 }),
-                    card_bg: Some(if dark { 0x0C0C10 } else { 0xFFFFFF }),
-                    content_bg: Some(if dark { 0x08080B } else { 0xE5E8EE }),
-                    accent: Some(if dark { 0xE8ECF4 } else { 0x111827 }),
-                    accent_text: Some(if dark { 0x06080B } else { 0xFFFFFF }),
-                    border: Some(if dark { (0xFFFFFF, 0x1E) } else { (0x0F172A, 0x22) }),
+                    window_bg: Some(if dark { 0x050507 } else { 0xFAF8F2 }),
+                    card_bg: Some(if dark { 0x0D0D11 } else { 0xFFFFFF }),
+                    content_bg: Some(if dark { 0x08080B } else { 0xF3EFE4 }),
+                    accent: Some(if dark { 0xFACC15 } else { 0xCA8A04 }),
+                    accent_text: Some(if dark { 0x09090B } else { 0xFFFFFF }),
+                    selection: Some(if dark { (0xFACC15, 0x2E) } else { (0xCA8A04, 0x26) }),
+                    selection_border: Some(if dark { (0xFACC15, 0xA8) } else { (0xCA8A04, 0x90) }),
+                    border: Some(if dark { (0xFACC15, 0x20) } else { (0x0F172A, 0x22) }),
                     ..Default::default()
                 },
             );

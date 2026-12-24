@@ -199,6 +199,10 @@ pub struct IslandRig {
     pub pill_flash: Motion,
     /// Floating orb hover/drag scale feel (0.0 -> 1.0).
     pub orb_hover: Motion,
+    /// Collapsed edge capsule auto-hide slide (0.0 = tucked off edge, 1.0 = visible).
+    pub pill_reveal: Motion,
+    /// History commit list reveal animation when switching repos (0.0 -> 1.0).
+    pub history_reveal: Motion,
     /// Per-commit accordion expand/collapse springs keyed by commit hash.
     pub commit_accordions: HashMap<String, Motion>,
     /// Universal sliding segmented pill springs (Surface, Mode, Motion, Dock).
@@ -231,6 +235,8 @@ impl IslandRig {
             celebrate: Motion::at(SpringSpec::new(9.5, 0.78), 1.0),
             pill_flash: Motion::at(SpringSpec::critical(5.5), 0.0),
             orb_hover: Motion::at(SpringSpec::new(34.0, 0.74), 0.0),
+            pill_reveal: Motion::at(SpringSpec::new(34.0, 0.80), 1.0),
+            history_reveal: Motion::at(SpringSpec::new(28.0, 0.86), 1.0),
             commit_accordions: HashMap::new(),
             surface_idx: Motion::at(SpringSpec::new(34.0, 0.78), 0.0),
             mode_idx: Motion::at(SpringSpec::new(34.0, 0.78), 0.0),
@@ -331,6 +337,16 @@ impl IslandRig {
         self.pill_flash.snap_and_animate(1.0, 0.0, SpringSpec::critical(4.6), now, animate);
     }
 
+    pub fn set_pill_reveal(&mut self, amount: f32, preset: MotionPreset) {
+        let now = self.now();
+        self.pill_reveal.set_target(amount.clamp(0.0, 1.0), now, preset != MotionPreset::Reduced);
+    }
+
+    pub fn trigger_history_reveal(&mut self, preset: MotionPreset) {
+        let now = self.now();
+        self.history_reveal.snap_and_animate(0.0, 1.0, SpringSpec::new(28.0, 0.86), now, preset != MotionPreset::Reduced);
+    }
+
     pub fn sample_accordion(&mut self, hash: &str, open: bool, preset: MotionPreset, now: f64) -> f32 {
         let target = if open { 1.0 } else { 0.0 };
         let entry = self
@@ -414,6 +430,8 @@ impl IslandRig {
             || self.celebrate.is_moving()
             || self.pill_flash.is_moving()
             || self.orb_hover.is_moving()
+            || self.pill_reveal.is_moving()
+            || self.history_reveal.is_moving()
             || self.commit_accordions.values().any(|m| m.is_moving())
             || self.surface_idx.is_moving()
             || self.mode_idx.is_moving()

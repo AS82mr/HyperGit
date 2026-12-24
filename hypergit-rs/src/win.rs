@@ -177,7 +177,7 @@ pub mod platform {
     }
 
     enum WinCmd {
-        InitIsland { hwnd: isize, dock: DockMode, dock_frac: f32, float_x: i32, float_y: i32 },
+        InitIsland { hwnd: isize, dock: DockMode, dock_frac: f32, dock_mon_x: i32, dock_mon_y: i32, float_x: i32, float_y: i32 },
         InitPopup { hwnd: isize, center_x: i32, center_y: i32, logical_w: f32, logical_h: f32, scale: f32 },
         Move { hwnd: isize, x: i32, y: i32 },
         SetRegion { hwnd: isize, left: i32, top: i32, right: i32, bottom: i32, radius: i32 },
@@ -212,8 +212,8 @@ pub mod platform {
 
     fn exec_win_cmd(cmd: WinCmd) {
         match cmd {
-            WinCmd::InitIsland { hwnd, dock, dock_frac, float_x, float_y } => {
-                init_island_sync(hwnd, dock, dock_frac, float_x, float_y);
+            WinCmd::InitIsland { hwnd, dock, dock_frac, dock_mon_x, dock_mon_y, float_x, float_y } => {
+                init_island_sync(hwnd, dock, dock_frac, dock_mon_x, dock_mon_y, float_x, float_y);
             }
             WinCmd::InitPopup { hwnd, center_x, center_y, logical_w, logical_h, scale } => {
                 init_popup_sync(hwnd, center_x, center_y, logical_w, logical_h, scale);
@@ -261,7 +261,7 @@ pub mod platform {
     /// disables DWM border/corners/shadow, triggers a real `WM_SIZE` so rf-gpui's D3D11 swapchain
     /// spans 100% of the window rect (0px gap on Right / Left / Top edges!), and positions at the
     /// saved dock slot. Does NOT set `WS_EX_NOACTIVATE` so inputs accept typing natively.
-    fn init_island_sync(hwnd_raw: isize, dock: DockMode, dock_frac: f32, float_x: i32, float_y: i32) {
+    fn init_island_sync(hwnd_raw: isize, dock: DockMode, dock_frac: f32, dock_mon_x: i32, dock_mon_y: i32, float_x: i32, float_y: i32) {
         if hwnd_raw == 0 {
             return;
         }
@@ -328,6 +328,8 @@ pub mod platform {
 
             let wa = if dock == DockMode::Float && float_x > -90000 && float_y > -90000 {
                 work_area_for_point(float_x, float_y)
+            } else if dock != DockMode::Float && dock_mon_x > -90000 && dock_mon_y > -90000 {
+                work_area_for_point(dock_mon_x, dock_mon_y)
             } else {
                 primary_work_area()
             };
@@ -420,8 +422,8 @@ pub mod platform {
         let _ = worker().send(WinCmd::InitPopup { hwnd: hwnd_raw, center_x, center_y, logical_w, logical_h, scale });
     }
 
-    pub fn init_island_async(hwnd_raw: isize, dock: DockMode, dock_frac: f32, float_x: i32, float_y: i32) {
-        let _ = worker().send(WinCmd::InitIsland { hwnd: hwnd_raw, dock, dock_frac, float_x, float_y });
+    pub fn init_island_async(hwnd_raw: isize, dock: DockMode, dock_frac: f32, dock_mon_x: i32, dock_mon_y: i32, float_x: i32, float_y: i32) {
+        let _ = worker().send(WinCmd::InitIsland { hwnd: hwnd_raw, dock, dock_frac, dock_mon_x, dock_mon_y, float_x, float_y });
     }
 
     pub fn move_window_async(hwnd_raw: isize, x: i32, y: i32) {
@@ -436,6 +438,7 @@ pub mod platform {
         dock: DockMode,
         dragging: bool,
         notch_mode: bool,
+        auto_hide: bool,
         orb_cx_logical: f32,
         orb_cy_logical: f32,
         pill_h_logical: f32,
@@ -458,6 +461,35 @@ pub mod platform {
             let cx = il + cl_w / 2;
             let cy = it + cl_h / 2;
             (cx - rad, cy - rad, cx + rad, cy + rad, rad)
+        } else if auto_hide && dock != DockMode::Float {
+            // Sleek 4px trigger sliver flush on docked edge (multi-monitor safe, zero click blocking!)
+            let sliver = (4.0 * sc).round().max(3.0) as i32;
+            match dock {
+                DockMode::Right => {
+                    let ph_l = if notch_mode { 104.0 } else { pill_h_logical + 16.0 };
+                    let ph = (ph_l * sc).round() as i32;
+                    let cy = it + (orb_cy_logical * sc).round() as i32;
+                    let top = (cy - ph / 2).max(0);
+                    let bottom = (top + ph).min(win_h);
+                    ((il + cl_w - sliver).max(0), top, win_w, bottom, 2)
+                }
+                DockMode::Left => {
+                    let ph_l = if notch_mode { 104.0 } else { pill_h_logical + 16.0 };
+                    let ph = (ph_l * sc).round() as i32;
+                    let cy = it + (orb_cy_logical * sc).round() as i32;
+                    let top = (cy - ph / 2).max(0);
+                    let bottom = (top + ph).min(win_h);
+                    (0, top, (il + sliver).min(win_w), bottom, 2)
+                }
+                DockMode::Top => {
+                    let pw = ((if notch_mode { 136.0 } else { 196.0 }) * sc).round() as i32;
+                    let cx = il + (orb_cx_logical * sc).round() as i32;
+                    let left = (cx - pw / 2).max(0);
+                    let right = (left + pw).min(win_w);
+                    (left, 0, right, (it + sliver).min(win_h), 2)
+                }
+                DockMode::Float => unreachable!(),
+            }
         } else {
             match dock {
                 DockMode::Right => {

@@ -13,7 +13,7 @@ use crate::config::{self, Config, DockMode};
 use crate::diff_popup::{HoldDiffView, POPUP_H, POPUP_W};
 use crate::git::{self, BranchInfo, CommitInfo, FileItem, FileSection, OpResult, RepoStatus, StashInfo};
 use crate::spring::{IslandRig, MotionPreset};
-use crate::theme::{self, Palette, ThemeEntry, ThemeSource};
+use crate::theme::{self, CustomThemeDraft, Palette, ThemeEntry, ThemeSource};
 use crate::tracker::{RecentRepo, RustyFilesTracker};
 use crate::win::platform;
 
@@ -39,15 +39,18 @@ enum Tab {
 pub enum ActiveSlider {
     Opacity,
     Sheen,
+    ColorHue,
+    ColorSat,
+    ColorVal,
 }
 
 fn surface_to_idx(raw: &str) -> usize {
     match theme::normalize_surface(raw) {
-        "liquid" => 1,
+        "obsidian" => 1,
         "tinted" => 2,
         "solid" => 3,
         "oled" => 4,
-        _ => 0,
+        _ => 0, // liquid is now first!
     }
 }
 
@@ -66,6 +69,10 @@ fn dock_to_idx(mode: DockMode) -> usize {
         DockMode::Float => 3,
         DockMode::Right => 0,
     }
+}
+
+fn dock_peek_mode(mode: DockMode) -> bool {
+    mode != DockMode::Float
 }
 
 #[derive(Clone, Debug)]
@@ -274,6 +281,11 @@ pub struct HyperGitView {
     theme_version: u64,
     available_themes: Vec<ThemeEntry>,
     theme_creator_open: bool,
+    theme_draft: CustomThemeDraft,
+    active_color_token: usize,
+    picker_h: f32,
+    picker_s: f32,
+    picker_v: f32,
     tab: Tab,
     rig: IslandRig,
     clip_is_pill: bool,
@@ -291,7 +303,9 @@ pub struct HyperGitView {
     recent_repos: Vec<RecentRepo>,
     branches: Vec<BranchInfo>,
     commits: Vec<CommitInfo>,
+    loading_history: bool,
     expanded_commit: Option<String>,
+    expanded_commit_show_all: bool,
     stashes: Vec<StashInfo>,
     auth: AuthStatus,
 
@@ -387,13 +401,18 @@ impl HyperGitView {
             palette,
             available_themes,
             theme_creator_open: false,
+            theme_draft: CustomThemeDraft::default(),
+            active_color_token: 0,
+            picker_h: 48.0,
+            picker_s: 0.92,
+            picker_v: 0.98,
             tab: start_tab,
             rig: IslandRig::new(open_now, start_tab as usize as f32),
             clip_is_pill: !open_now,
             anim_start: None,
             anim_frames: 0,
             cfg,
-            active_dir: initial_dir,
+            active_dir: initial_dir.clone(),
             repo_root: initial_root,
             repo_gen: 0,
             git_status: None,
@@ -403,7 +422,9 @@ impl HyperGitView {
             recent_repos: Vec::new(),
             branches: Vec::new(),
             commits: Vec::new(),
+            loading_history: !initial_dir.is_empty(),
             expanded_commit: None,
+            expanded_commit_show_all: false,
             stashes: Vec::new(),
             auth: AuthStatus::default(),
             repo_popover: false,
@@ -546,6 +567,14 @@ impl HyperGitView {
         cx.notify();
     }
 
+    pub fn set_pill_reveal(&mut self, amount: f32, cx: &mut Context<Self>) {
+        let target = amount.clamp(0.0, 1.0);
+        if (self.rig.pill_reveal.target() - target).abs() > 0.01 {
+            self.rig.set_pill_reveal(target, self.motion_preset());
+            cx.notify();
+        }
+    }
+
     pub fn set_orb_hover(&mut self, amount: f32, cx: &mut Context<Self>) {
         self.rig.set_orb_hover(amount, self.motion_preset());
         cx.notify();
@@ -593,12 +622,32 @@ impl HyperGitView {
                     self.reload_theme_now(Some(window), cx);
                 }
             }
+            ActiveSlider::ColorHue => {
+                self.picker_h = frac * 359.0;
+                let rgb24 = theme::hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
+                self.theme_draft.set_token(self.active_color_token, rgb24);
+                cx.notify();
+            }
+            ActiveSlider::ColorSat => {
+                self.picker_s = frac;
+                let rgb24 = theme::hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
+                self.theme_draft.set_token(self.active_color_token, rgb24);
+                cx.notify();
+            }
+            ActiveSlider::ColorVal => {
+                self.picker_v = frac;
+                let rgb24 = theme::hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
+                self.theme_draft.set_token(self.active_color_token, rgb24);
+                cx.notify();
+            }
         }
     }
 
     pub fn finish_slider(&mut self, cx: &mut Context<Self>) {
-        if self.active_slider.take().is_some() {
-            config::save(&self.cfg);
+        if let Some(sl) = self.active_slider.take() {
+            if matches!(sl, ActiveSlider::Opacity | ActiveSlider::Sheen) {
+                config::save(&self.cfg);
+            }
             cx.notify();
         }
     }
@@ -610,6 +659,8 @@ impl HyperGitView {
         let win_h = (wb - wt).max(400);
         let wa = if self.cfg.dock() == DockMode::Float && self.cfg.float_x > -90000 && self.cfg.float_y > -90000 {
             platform::work_area_for_point(self.cfg.float_x, self.cfg.float_y)
+        } else if self.cfg.dock() != DockMode::Float && self.cfg.dock_mon_x > -90000 && self.cfg.dock_mon_y > -90000 {
+            platform::work_area_for_point(self.cfg.dock_mon_x, self.cfg.dock_mon_y)
         } else {
             platform::primary_work_area()
         };
@@ -633,6 +684,7 @@ impl HyperGitView {
                 self.cfg.dock(),
                 false,
                 self.cfg.pure_black_notch,
+                self.cfg.auto_hide_pill,
                 self.orb_cx,
                 self.orb_cy,
                 self.cfg.pill_height_px,
@@ -657,6 +709,7 @@ impl HyperGitView {
             self.hwnd,
             DockMode::Float,
             true,
+            false,
             false,
             self.orb_cx,
             self.orb_cy,
@@ -685,6 +738,8 @@ impl HyperGitView {
             self.cfg.float_y = cy_px;
         } else {
             self.cfg.dock_pos_frac = frac;
+            self.cfg.dock_mon_x = (wa.0 + wa.2) / 2;
+            self.cfg.dock_mon_y = (wa.1 + wa.3) / 2;
         }
         config::save(&self.cfg);
         self.rig.set_orb_hover(0.0, self.motion_preset());
@@ -711,6 +766,7 @@ impl HyperGitView {
             target,
             false,
             self.cfg.pure_black_notch,
+            self.cfg.auto_hide_pill,
             ocx,
             ocy,
             self.cfg.pill_height_px,
@@ -755,6 +811,7 @@ impl HyperGitView {
         self.anim_frames = 0;
 
         if expand {
+            self.rig.set_pill_reveal(1.0, preset);
             self.grace_until = Instant::now() + Duration::from_millis(if focus_commit { 2500 } else { 420 });
             if self.clip_is_pill {
                 self.clip_is_pill = false;
@@ -949,6 +1006,8 @@ impl HyperGitView {
                         if changed_repo {
                             v.repo_gen = v.repo_gen.wrapping_add(1);
                             v.expanded_commit = None;
+                            v.expanded_commit_show_all = false;
+                            v.loading_history = !v.repo_root.is_empty();
                             v.diff = None;
                             v.confirm = None;
                             v.amend = false;
@@ -974,6 +1033,8 @@ impl HyperGitView {
         self.repo_root = new_root.clone();
         self.active_dir = new_root.clone();
         self.expanded_commit = None;
+        self.expanded_commit_show_all = false;
+        self.loading_history = !new_root.is_empty();
         self.diff = None;
         self.confirm = None;
         self.amend = false;
@@ -1028,8 +1089,13 @@ impl HyperGitView {
                 if v.repo_gen != my_gen {
                     return;
                 }
+                let was_loading = v.loading_history;
+                v.loading_history = false;
                 v.commits = commits;
                 v.stashes = stashes;
+                if was_loading {
+                    v.rig.trigger_history_reveal(v.motion_preset());
+                }
                 cx.notify();
             });
         })
@@ -1394,6 +1460,7 @@ impl HyperGitView {
         } else {
             self.expanded_commit = Some(hash);
         }
+        self.expanded_commit_show_all = false;
         self.rig.prune_accordions();
         cx.notify();
     }
@@ -2010,6 +2077,9 @@ impl HyperGitView {
     fn render_history_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let now = self.rig.now();
         let preset = self.motion_preset();
+        let hist_rev = self.rig.history_reveal.sample(now).clamp(0.0, 1.0);
+        let is_loading_hist = self.loading_history;
+        let show_all_files = self.expanded_commit_show_all;
         let expanded_hash = self.expanded_commit.clone();
         let commits_snap = self.commits.clone();
         let acc_vals: Vec<f32> = commits_snap
@@ -2126,8 +2196,32 @@ impl HyperGitView {
                                         cx.notify();
                                     }))),
                             )
-                            .when(commits_snap.is_empty(), |el| el.child(div().text_size(px(11.0)).text_color(p.text_muted).child("No commits yet.")))
+                            .when(commits_snap.is_empty() && is_loading_hist, |el| {
+                                el.children((0..3).map(|sk| {
+                                    let pulse = 0.42 + 0.18 * (((now as f32) * 3.2) + sk as f32 * 0.7).sin();
+                                    div()
+                                        .p(px(9.0))
+                                        .rounded(px(11.0))
+                                        .bg(p.input_bg)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .opacity(pulse)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .child(div().w(px(210.0 - sk as f32 * 30.0)).h(px(11.0)).rounded(px(5.0)).bg(p.surface_hover))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .gap(px(7.0))
+                                                .child(div().w(px(52.0)).h(px(10.0)).rounded(px(4.0)).bg(p.accent_soft))
+                                                .child(div().w(px(96.0)).h(px(10.0)).rounded(px(4.0)).bg(p.surface_hover)),
+                                        )
+                                }))
+                            })
+                            .when(commits_snap.is_empty() && !is_loading_hist, |el| el.child(div().text_size(px(11.0)).text_color(p.text_muted).child("No commits yet.")))
                             .children(commits_snap.iter().enumerate().map(|(ci, c)| {
+                                let rev_row = ((hist_rev - (ci.min(8) as f32) * 0.04) / 0.65).clamp(0.0, 1.0);
                                 let is_open = expanded_hash.as_deref() == Some(c.hash.as_str());
                                 let acc_t = acc_vals[ci];
                                 let at = acc_t.clamp(0.0, 1.0);
@@ -2145,6 +2239,8 @@ impl HyperGitView {
                                 let bdr_col = lerp_hsla(p.border, p.accent_border, at);
 
                                 div()
+                                    .opacity(if commits_snap.is_empty() { 1.0 } else { 0.3 + 0.7 * rev_row })
+                                    .mt(px((1.0 - rev_row) * 5.0))
                                     .rounded(px(11.0))
                                     .bg(p.input_bg)
                                     .border_1()
@@ -2215,9 +2311,17 @@ impl HyperGitView {
                                                     .child(div().text_color(p.text_muted).flex_shrink_0().child(c.rel.clone())),
                                             ),
                                     )
-                                    // Butter-smooth 240Hz spring accordion drawer (0ms pre-fetched files!)
+                                    // Zero double-scrolling 240Hz spring accordion drawer (shows 8 files inline + 'Show all'!)
                                     .when(drawer_visible, |card| {
-                                        let natural_h = (64.0 + (files_snap.len().max(1) as f32 * 35.0)).min(290.0);
+                                        const MAX_INLINE_FILES: usize = 8;
+                                        let has_more = files_snap.len() > MAX_INLINE_FILES;
+                                        let visible_len = if show_all_files || !has_more {
+                                            files_snap.len()
+                                        } else {
+                                            MAX_INLINE_FILES
+                                        };
+                                        let extra_btn_h = if has_more { 30.0 } else { 0.0 };
+                                        let natural_h = 62.0 + (visible_len.max(1) as f32 * 34.5) + extra_btn_h;
                                         let cur_h = (natural_h * at).max(0.0);
                                         let inner_slide = (1.0 - at) * -8.0;
                                         card.child(
@@ -2231,9 +2335,7 @@ impl HyperGitView {
                                                 .bg(p.surface)
                                                 .child(
                                                     div()
-                                                        .id(ElementId::Name(format!("cm-body-{ci}").into()))
-                                                        .size_full()
-                                                        .overflow_y_scroll()
+                                                        .w_full()
                                                         .px(px(8.0))
                                                         .py(px(7.0))
                                                         .mt(px(inner_slide))
@@ -2285,7 +2387,7 @@ impl HyperGitView {
                                                             .child("Hold Diff to preview & scroll · Undo reverts just that file."),
                                                     )
                                                 })
-                                                .children(files_snap.iter().enumerate().map(|(fi, cf)| {
+                                                .children(files_snap.iter().take(visible_len).enumerate().map(|(fi, cf)| {
                                                     let row_t = ((at - (fi.min(6) as f32) * 0.045) / 0.62).clamp(0.0, 1.0);
                                                     let (base, dir_part) = match cf.path.rfind('/') {
                                                         Some(pos) => (cf.path[pos + 1..].to_string(), cf.path[..pos].to_string()),
@@ -2391,7 +2493,27 @@ impl HyperGitView {
                                                                     cx.notify();
                                                                 }))),
                                                         )
-                                                })),
+                                                }))
+                                                .when(has_more, |col| {
+                                                    let total_f = files_snap.len();
+                                                    col.child(
+                                                        div()
+                                                            .pt(px(2.0))
+                                                            .flex()
+                                                            .justify_center()
+                                                            .child(self.chip_btn(
+                                                                format!("cm-more-{ci}"),
+                                                                Some(if show_all_files { IconName::ChevronUp } else { IconName::ChevronDown }),
+                                                                if show_all_files { "Show fewer".to_string() } else { format!("Show all {total_f} files") },
+                                                                false,
+                                                                false,
+                                                                cx.listener(|this, _, _, cx| {
+                                                                    this.expanded_commit_show_all = !this.expanded_commit_show_all;
+                                                                    cx.notify();
+                                                                }),
+                                                            )),
+                                                    )
+                                                }),
                                                 ),
                                         )
                                     })
@@ -2761,6 +2883,7 @@ impl HyperGitView {
         let t_rf_font = self.rig.sample_toggle("set-rf-font", self.cfg.sync_rustyfiles_font, preset, now);
         let t_notch = self.rig.sample_toggle("set-notch-black", self.cfg.pure_black_notch, preset, now);
         let t_rf = self.rig.sample_toggle("set-rf", self.cfg.track_rustyfiles, preset, now);
+        let t_autohide = self.rig.sample_toggle("set-autohide", self.cfg.auto_hide_pill, preset, now);
         let t_auto = self.rig.sample_toggle("set-auto", autostart, preset, now);
         let t_untr = self.rig.sample_toggle("set-untr", self.cfg.show_untracked, preset, now);
         let t_conf = self.rig.sample_toggle("set-conf", self.cfg.confirm_discard, preset, now);
@@ -2881,13 +3004,6 @@ impl HyperGitView {
                                 })
                                 .into_any_element()
                         };
-
-                        let preview_acc = theme::parse_hex_rgba(&self.theme_accent_input.read(cx).value())
-                            .map(|(c, _)| c)
-                            .unwrap_or(0x7C8CFF);
-                        let preview_bg = theme::parse_hex_rgba(&self.theme_bg_input.read(cx).value())
-                            .map(|(c, _)| c)
-                            .unwrap_or(0x10141E);
 
                         let surf_slot_w = (seg_w - 2.0) / 5.0;
                         let mode_slot_w = (seg_w - 2.0) / 2.0;
@@ -3020,8 +3136,8 @@ impl HyperGitView {
                                             .items_center()
                                             .child(render_lens_pill(&p, surf_x.clamp(0.0, 4.0) * surf_slot_w, surf_slot_w, surf_vel))
                                             .children([
-                                                (0usize, "obsidian", "Obsidian"),
-                                                (1usize, "liquid", "Liquid"),
+                                                (0usize, "liquid", "Liquid"),
+                                                (1usize, "obsidian", "Obsidian"),
                                                 (2usize, "tinted", "Tint"),
                                                 (3usize, "solid", "Solid"),
                                                 (4usize, "oled", "OLED"),
@@ -3236,132 +3352,298 @@ impl HyperGitView {
                                                     }))),
                                             ),
                                     )
-                                    // Inline Custom Theme Studio
+                                    // Upgraded 6-Token Custom Theme Studio with Built-in Visual HSV Color Picker!
                                     .when(self.theme_creator_open, |el| {
-                                        let accent_presets = ["#00B7C3", "#7C8CFF", "#F59E0B", "#10B981", "#F43F5E", "#A855F7"];
-                                        let bg_presets = ["#0B0F15", "#0E1020", "#14110F", "#0B1512", "#161618", "#F3F6FB"];
+                                        let draft = self.theme_draft;
+                                        let tok_idx = self.active_color_token.min(5);
+                                        let cur_rgb = draft.token(tok_idx);
+                                        let (ph, ps, pv) = (self.picker_h, self.picker_s, self.picker_v);
+                                        let bar_w = seg_w - 22.0;
+                                        let hue_segs = 24usize;
+                                        let sv_segs = 14usize;
+                                        let quick_swatches = [
+                                            0xFACC15u32, 0x00B7C3, 0x7C8CFF, 0x10B981, 0xF43F5E,
+                                            0xA855F7, 0xFB923C, 0x050507, 0x0F172A, 0xF4F6FA,
+                                        ];
+                                        let tok_labels = [
+                                            (0usize, "Accent"),
+                                            (1usize, "Window"),
+                                            (2usize, "Card"),
+                                            (3usize, "Input"),
+                                            (4usize, "Text"),
+                                            (5usize, "Border"),
+                                        ];
+
                                         el.child(
                                             div()
-                                                .p(px(9.0))
-                                                .rounded(px(11.0))
+                                                .p(px(10.0))
+                                                .rounded(px(12.0))
                                                 .bg(p.input_bg)
                                                 .border_1()
                                                 .border_color(p.accent_border)
                                                 .flex()
                                                 .flex_col()
-                                                .gap(px(6.5))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(6.0))
-                                                        .child(vec_icon(IconName::Paintbrush, 12.5, p.accent))
-                                                        .child(div().text_size(px(11.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Custom Theme Studio")),
-                                                )
-                                                .child(div().rounded(px(8.0)).border_1().border_color(p.border).bg(p.surface).child(Input::new(&self.theme_name_input).appearance(false)))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .gap(px(6.0))
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .flex()
-                                                                .flex_col()
-                                                                .gap(px(3.0))
-                                                                .child(div().text_size(px(9.5)).text_color(p.text_muted).child("ACCENT HEX"))
-                                                                .child(div().rounded(px(8.0)).border_1().border_color(p.border).bg(p.surface).child(Input::new(&self.theme_accent_input).appearance(false)))
-                                                                .child(
-                                                                    div()
-                                                                        .flex()
-                                                                        .gap(px(4.0))
-                                                                        .children(accent_presets.into_iter().map(|hx| {
-                                                                            let c = theme::parse_hex_rgba(hx).map(|(v, _)| v).unwrap_or(0x7C8CFF);
-                                                                            div()
-                                                                                .id(ElementId::Name(format!("ap-{hx}").into()))
-                                                                                .w(px(15.0))
-                                                                                .h(px(15.0))
-                                                                                .rounded(px(99.0))
-                                                                                .bg(rgb(c))
-                                                                                .border_1()
-                                                                                .border_color(p.border_strong)
-                                                                                .cursor_pointer()
-                                                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                                                    this.theme_accent_input.update(cx, |inp, cx| inp.set_value(hx, window, cx));
-                                                                                    cx.notify();
-                                                                                }))
-                                                                        })),
-                                                                ),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .flex()
-                                                                .flex_col()
-                                                                .gap(px(3.0))
-                                                                .child(div().text_size(px(9.5)).text_color(p.text_muted).child("BACKGROUND HEX"))
-                                                                .child(div().rounded(px(8.0)).border_1().border_color(p.border).bg(p.surface).child(Input::new(&self.theme_bg_input).appearance(false)))
-                                                                .child(
-                                                                    div()
-                                                                        .flex()
-                                                                        .gap(px(4.0))
-                                                                        .children(bg_presets.into_iter().map(|hx| {
-                                                                            let c = theme::parse_hex_rgba(hx).map(|(v, _)| v).unwrap_or(0x0B0F15);
-                                                                            div()
-                                                                                .id(ElementId::Name(format!("bp-{hx}").into()))
-                                                                                .w(px(15.0))
-                                                                                .h(px(15.0))
-                                                                                .rounded(px(99.0))
-                                                                                .bg(rgb(c))
-                                                                                .border_1()
-                                                                                .border_color(p.border_strong)
-                                                                                .cursor_pointer()
-                                                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                                                    this.theme_bg_input.update(cx, |inp, cx| inp.set_value(hx, window, cx));
-                                                                                    cx.notify();
-                                                                                }))
-                                                                        })),
-                                                                ),
-                                                        ),
-                                                )
+                                                .gap(px(8.0))
                                                 .child(
                                                     div()
                                                         .flex()
                                                         .items_center()
                                                         .justify_between()
-                                                        .px(px(9.0))
-                                                        .py(px(6.0))
-                                                        .rounded(px(9.0))
-                                                        .bg(rgb(preview_bg))
-                                                        .border_1()
-                                                        .border_color(rgb(preview_acc))
                                                         .child(
                                                             div()
                                                                 .flex()
                                                                 .items_center()
                                                                 .gap(px(6.0))
-                                                                .child(div().w(px(9.0)).h(px(9.0)).rounded(px(99.0)).bg(rgb(preview_acc)))
-                                                                .child(div().text_size(px(10.6)).text_color(if ((preview_bg >> 16) & 0xFF) > 150 { rgb(0x0F172A) } else { rgb(0xF1F5FA) }).child("Live Theme Preview")),
+                                                                .child(vec_icon(IconName::Paintbrush, 12.5, p.accent))
+                                                                .child(div().text_size(px(11.3)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Custom Theme Studio")),
                                                         )
-                                                        .child(self.primary_btn("save-custom-theme", Some(IconName::Check), "Save & Apply", cx.listener(|this, _, window, cx| {
-                                                            let nm = this.theme_name_input.read(cx).value().to_string();
-                                                            let ac = this.theme_accent_input.read(cx).value().to_string();
-                                                            let bg = this.theme_bg_input.read(cx).value().to_string();
-                                                            let ac_use = if ac.trim().is_empty() { "#7C8CFF".to_string() } else { ac };
-                                                            let bg_use = if bg.trim().is_empty() { "#10141E".to_string() } else { bg };
-                                                            match theme::save_custom_theme(&nm, &ac_use, &bg_use) {
-                                                                Ok(id) => {
-                                                                    this.cfg.sync_rustyfiles_theme = false;
-                                                                    this.cfg.rustyfiles_theme_pick = id;
-                                                                    config::save(&this.cfg);
-                                                                    this.theme_creator_open = false;
-                                                                    this.theme_name_input.update(cx, |inp, cx| inp.set_value("", window, cx));
-                                                                    this.reload_theme_now(Some(window), cx);
-                                                                    this.notify_toast(ToastKind::Success, "Custom theme saved!", r"Saved to %APPDATA%\hypergit\themes", false, cx);
-                                                                }
-                                                                Err(e) => this.toast(e, false, false, cx),
-                                                            }
+                                                        .child(self.chip_btn("harm-theme", Some(IconName::WandSparkles), "Harmonize", false, false, cx.listener(|this, _, _, cx| {
+                                                            this.theme_draft = CustomThemeDraft::harmonize(this.theme_draft.accent, this.theme_draft.window_bg);
+                                                            let (h, s, v) = theme::rgb_to_hsv(this.theme_draft.token(this.active_color_token));
+                                                            this.picker_h = h; this.picker_s = s; this.picker_v = v;
+                                                            cx.notify();
                                                         }))),
+                                                )
+                                                .child(div().rounded(px(8.0)).border_1().border_color(p.border).bg(p.surface).child(Input::new(&self.theme_name_input).appearance(false)))
+                                                // 6 Token selector chips
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_wrap()
+                                                        .gap(px(4.0))
+                                                        .children(tok_labels.into_iter().map(|(ti, lbl)| {
+                                                            let active = tok_idx == ti;
+                                                            let col = draft.token(ti);
+                                                            div()
+                                                                .id(ElementId::Name(format!("tk-{ti}").into()))
+                                                                .px(px(7.0))
+                                                                .py(px(3.5))
+                                                                .rounded(px(7.5))
+                                                                .bg(if active { p.accent_soft } else { p.surface })
+                                                                .border_1()
+                                                                .border_color(if active { p.accent } else { p.border })
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(5.0))
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.active_color_token = ti;
+                                                                    let (h, s, v) = theme::rgb_to_hsv(this.theme_draft.token(ti));
+                                                                    this.picker_h = h; this.picker_s = s; this.picker_v = v;
+                                                                    cx.notify();
+                                                                }))
+                                                                .child(div().w(px(10.0)).h(px(10.0)).rounded(px(99.0)).bg(rgb(col)).border_1().border_color(p.border_strong))
+                                                                .child(div().text_size(px(10.0)).font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }).text_color(if active { p.text } else { p.text_dim }).child(lbl))
+                                                        })),
+                                                )
+                                                // Visual HSV Color Picker
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .text_size(px(9.8))
+                                                                .child(div().text_color(p.text_muted).child("VISUAL COLOR PICKER"))
+                                                                .child(
+                                                                    div()
+                                                                        .px(px(6.0))
+                                                                        .py(px(1.5))
+                                                                        .rounded(px(5.0))
+                                                                        .bg(p.surface)
+                                                                        .border_1()
+                                                                        .border_color(p.border)
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(4.5))
+                                                                        .child(div().w(px(9.0)).h(px(9.0)).rounded(px(99.0)).bg(rgb(cur_rgb)))
+                                                                        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(format!("#{cur_rgb:06X}"))),
+                                                                ),
+                                                        )
+                                                        // Hue rainbow slider
+                                                        .child(
+                                                            div()
+                                                                .id("hsv-hue")
+                                                                .relative()
+                                                                .w(px(bar_w))
+                                                                .h(px(18.0))
+                                                                .flex()
+                                                                .items_center()
+                                                                .cursor_pointer()
+                                                                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                                                    this.active_slider = Some(ActiveSlider::ColorHue);
+                                                                    let (cx_px, _) = platform::cursor_pos();
+                                                                    let (l, _, r, _) = platform::window_rect(this.hwnd);
+                                                                    this.update_slider_from_cursor(cx_px, l, r, this.scale, window, cx);
+                                                                }))
+                                                                .child(
+                                                                    div()
+                                                                        .w_full()
+                                                                        .h(px(10.0))
+                                                                        .rounded(px(99.0))
+                                                                        .overflow_hidden()
+                                                                        .flex()
+                                                                        .children((0..hue_segs).map(|hi| {
+                                                                            let c = theme::hsv_to_rgb(hi as f32 * (360.0 / hue_segs as f32), 0.92, 0.98);
+                                                                            div().flex_1().h_full().bg(rgb(c))
+                                                                        })),
+                                                                )
+                                                                .child(render_crystal_thumb(&p, bar_w, (ph / 359.0).clamp(0.0, 1.0), self.active_slider == Some(ActiveSlider::ColorHue))),
+                                                        )
+                                                        // Saturation slider
+                                                        .child(
+                                                            div()
+                                                                .id("hsv-sat")
+                                                                .relative()
+                                                                .w(px(bar_w))
+                                                                .h(px(18.0))
+                                                                .flex()
+                                                                .items_center()
+                                                                .cursor_pointer()
+                                                                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                                                    this.active_slider = Some(ActiveSlider::ColorSat);
+                                                                    let (cx_px, _) = platform::cursor_pos();
+                                                                    let (l, _, r, _) = platform::window_rect(this.hwnd);
+                                                                    this.update_slider_from_cursor(cx_px, l, r, this.scale, window, cx);
+                                                                }))
+                                                                .child(
+                                                                    div()
+                                                                        .w_full()
+                                                                        .h(px(10.0))
+                                                                        .rounded(px(99.0))
+                                                                        .overflow_hidden()
+                                                                        .flex()
+                                                                        .children((0..sv_segs).map(|si| {
+                                                                            let c = theme::hsv_to_rgb(ph, si as f32 / (sv_segs - 1) as f32, pv.max(0.2));
+                                                                            div().flex_1().h_full().bg(rgb(c))
+                                                                        })),
+                                                                )
+                                                                .child(render_crystal_thumb(&p, bar_w, ps.clamp(0.0, 1.0), self.active_slider == Some(ActiveSlider::ColorSat))),
+                                                        )
+                                                        // Brightness slider
+                                                        .child(
+                                                            div()
+                                                                .id("hsv-val")
+                                                                .relative()
+                                                                .w(px(bar_w))
+                                                                .h(px(18.0))
+                                                                .flex()
+                                                                .items_center()
+                                                                .cursor_pointer()
+                                                                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                                                    this.active_slider = Some(ActiveSlider::ColorVal);
+                                                                    let (cx_px, _) = platform::cursor_pos();
+                                                                    let (l, _, r, _) = platform::window_rect(this.hwnd);
+                                                                    this.update_slider_from_cursor(cx_px, l, r, this.scale, window, cx);
+                                                                }))
+                                                                .child(
+                                                                    div()
+                                                                        .w_full()
+                                                                        .h(px(10.0))
+                                                                        .rounded(px(99.0))
+                                                                        .overflow_hidden()
+                                                                        .flex()
+                                                                        .children((0..sv_segs).map(|vi| {
+                                                                            let c = theme::hsv_to_rgb(ph, ps, vi as f32 / (sv_segs - 1) as f32);
+                                                                            div().flex_1().h_full().bg(rgb(c))
+                                                                        })),
+                                                                )
+                                                                .child(render_crystal_thumb(&p, bar_w, pv.clamp(0.0, 1.0), self.active_slider == Some(ActiveSlider::ColorVal))),
+                                                        )
+                                                        // Quick palette swatches
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap(px(4.0))
+                                                                .children(quick_swatches.into_iter().enumerate().map(|(qi, c)| {
+                                                                    div()
+                                                                        .id(ElementId::Name(format!("qs-{qi}").into()))
+                                                                        .w(px(18.0))
+                                                                        .h(px(18.0))
+                                                                        .rounded(px(99.0))
+                                                                        .bg(rgb(c))
+                                                                        .border_1()
+                                                                        .border_color(if c == cur_rgb { Hsla::from(rgb(0xFFFFFF)) } else { p.border_strong })
+                                                                        .cursor_pointer()
+                                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                                            this.theme_draft.set_token(this.active_color_token, c);
+                                                                            let (h, s, v) = theme::rgb_to_hsv(c);
+                                                                            this.picker_h = h; this.picker_s = s; this.picker_v = v;
+                                                                            cx.notify();
+                                                                        }))
+                                                                })),
+                                                        ),
+                                                )
+                                                // Live Mini Island Preview using ALL 6 tokens!
+                                                .child(
+                                                    div()
+                                                        .p(px(8.0))
+                                                        .rounded(px(10.0))
+                                                        .bg(rgb(draft.window_bg))
+                                                        .border_1()
+                                                        .border_color(rgb(draft.border))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .p(px(7.0))
+                                                                .rounded(px(8.0))
+                                                                .bg(rgb(draft.card_bg))
+                                                                .border_1()
+                                                                .border_color(rgb(draft.border))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(6.0))
+                                                                        .child(div().w(px(9.0)).h(px(9.0)).rounded(px(99.0)).bg(rgb(draft.accent)))
+                                                                        .child(div().text_size(px(10.4)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(draft.text)).child("Live 6-Token Preview")),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .px(px(7.0))
+                                                                        .py(px(2.5))
+                                                                        .rounded(px(6.0))
+                                                                        .bg(rgb(draft.accent))
+                                                                        .text_size(px(9.5))
+                                                                        .font_weight(FontWeight::BOLD)
+                                                                        .text_color(if (((draft.accent >> 16) & 0xFF) as f32 * 0.299 + ((draft.accent >> 8) & 0xFF) as f32 * 0.587 + (draft.accent & 0xFF) as f32 * 0.114) > 138.0 { rgb(0x09090B) } else { rgb(0xFFFFFF) })
+                                                                        .child("Commit"),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap(px(6.0))
+                                                                .child(div().flex_1().px(px(7.0)).py(px(4.5)).rounded(px(6.0)).bg(rgb(draft.input_bg)).border_1().border_color(rgb(draft.border)).text_size(px(9.8)).text_color(rgb(draft.text)).child("Input field"))
+                                                                .child(self.primary_btn("save-custom-theme", Some(IconName::Check), "Save & Apply", cx.listener(|this, _, window, cx| {
+                                                                    let nm = this.theme_name_input.read(cx).value().to_string();
+                                                                    match theme::save_custom_theme_full(&nm, &this.theme_draft) {
+                                                                        Ok(id) => {
+                                                                            this.cfg.sync_rustyfiles_theme = false;
+                                                                            this.cfg.rustyfiles_theme_pick = id;
+                                                                            config::save(&this.cfg);
+                                                                            this.theme_creator_open = false;
+                                                                            this.theme_name_input.update(cx, |inp, cx| inp.set_value("", window, cx));
+                                                                            this.reload_theme_now(Some(window), cx);
+                                                                            this.notify_toast(ToastKind::Success, "Custom theme saved!", r"6-token theme saved to %APPDATA%\hypergit	hemes", false, cx);
+                                                                        }
+                                                                        Err(e) => this.toast(e, false, false, cx),
+                                                                    }
+                                                                }))),
+                                                        ),
                                                 ),
                                         )
                                     })
@@ -3482,6 +3764,17 @@ impl HyperGitView {
                                 config::save(&this.cfg);
                                 cx.notify();
                             })))
+                            .child(self.setting_toggle("set-autohide", "Auto-hide edge capsule", Some("Tuck Right/Left/Top pill until cursor hits edge"), self.cfg.auto_hide_pill, t_autohide, cx.listener(|this, _, _, cx| {
+                                this.cfg.auto_hide_pill = !this.cfg.auto_hide_pill;
+                                config::save(&this.cfg);
+                                this.rig.set_pill_reveal(if this.cfg.auto_hide_pill && !this.expanded { 0.0 } else { 1.0 }, this.motion_preset());
+                                if !this.expanded {
+                                    this.sync_dock_geometry(this.scale, true, cx);
+                                }
+                                let msg = if this.cfg.auto_hide_pill { "Auto-hide enabled" } else { "Auto-hide disabled" };
+                                this.notify_toast(ToastKind::Info, msg, "Touch the docked edge to peek & expand.", false, cx);
+                                cx.notify();
+                            })))
                             .child(self.setting_toggle("set-auto", "Launch at Windows sign-in", None, autostart, t_auto, cx.listener(move |this, _, _, cx| {
                                 let ok = platform::set_autostart(!autostart);
                                 this.toast(if ok && !autostart { "Auto-start enabled" } else { "Auto-start disabled" }, ok, false, cx);
@@ -3573,7 +3866,7 @@ impl HyperGitView {
                                     .items_center()
                                     .justify_between()
                                     .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("HyperGit Native GPUI"))
-                                    .child(div().text_size(px(10.5)).text_color(p.text_muted).child("v0.9.0 · DX11 · 240Hz")),
+                                    .child(div().text_size(px(10.5)).text_color(p.text_muted).child("v0.9.1 · DX11 · 240Hz")),
                             )
                             .child(div().text_size(px(10.8)).text_color(p.text_dim).child("Toggle anytime with Ctrl+Alt+G. Rendered natively on rf-gpui DirectX 11."))
                             .child(
@@ -4416,6 +4709,11 @@ impl Render for HyperGitView {
         let was_island_moving = self.rig.island_moving();
 
         let pull = self.rig.pill_pull.sample(now);
+        let reveal = if self.cfg.auto_hide_pill && dock_peek_mode(self.cfg.dock()) {
+            self.rig.pill_reveal.sample(now).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let orb_hov = self.rig.orb_hover.sample(now);
         let w_raw = self.rig.width.sample(now);
         let h_raw = self.rig.height.sample(now);
@@ -4461,6 +4759,7 @@ impl Render for HyperGitView {
                     self.cfg.dock(),
                     false,
                     self.cfg.pure_black_notch,
+                    self.cfg.auto_hide_pill,
                     self.orb_cx,
                     self.orb_cy,
                     self.cfg.pill_height_px,
@@ -4612,25 +4911,29 @@ impl Render for HyperGitView {
 
         // Compute capsule position inside the HWND so collapsed pill sits EXACTLY at `(orb_cx, orb_cy)`
         // and morphs smoothly into the expanded panel with 0px gap on Right / Left / Top edges!
+        let hide_eff = if w_clamped > 0.05 { 1.0 } else { reveal };
         let (cap_left, cap_top) = match dock {
             DockMode::Right => {
                 let right_gap = 12.0 * w_clamped;
-                let left = win_w - right_gap - cur_w;
+                let tuck = (cur_w - 3.0).max(0.0) * (1.0 - hide_eff);
+                let left = win_w - right_gap - cur_w + tuck;
                 let cy_rest = self.orb_cy.clamp(pill_h * 0.5 + 4.0, win_h - pill_h * 0.5 - 4.0);
                 let cy = cy_rest + ((win_h * 0.5) - cy_rest) * h_clamped;
                 (left, (cy - cur_h * 0.5).clamp(2.0, (win_h - cur_h - 2.0).max(2.0)))
             }
             DockMode::Left => {
                 let left_gap = 12.0 * w_clamped;
+                let tuck = (cur_w - 3.0).max(0.0) * (1.0 - hide_eff);
                 let cy_rest = self.orb_cy.clamp(pill_h * 0.5 + 4.0, win_h - pill_h * 0.5 - 4.0);
                 let cy = cy_rest + ((win_h * 0.5) - cy_rest) * h_clamped;
-                (left_gap, (cy - cur_h * 0.5).clamp(2.0, (win_h - cur_h - 2.0).max(2.0)))
+                (left_gap - tuck, (cy - cur_h * 0.5).clamp(2.0, (win_h - cur_h - 2.0).max(2.0)))
             }
             DockMode::Top => {
                 let top_gap = 12.0 * w_clamped;
+                let tuck = (cur_h - 3.0).max(0.0) * (1.0 - hide_eff);
                 let cx_rest = self.orb_cx.clamp(pill_w * 0.5 + 4.0, win_w - pill_w * 0.5 - 4.0);
                 let cx = cx_rest + ((win_w * 0.5) - cx_rest) * w_clamped;
-                ((cx - cur_w * 0.5).clamp(2.0, (win_w - cur_w - 2.0).max(2.0)), top_gap)
+                ((cx - cur_w * 0.5).clamp(2.0, (win_w - cur_w - 2.0).max(2.0)), top_gap - tuck)
             }
             DockMode::Float => {
                 let cx_rest = self.orb_cx.clamp(pill_w * 0.5 + 4.0, win_w - pill_w * 0.5 - 4.0);

@@ -39,6 +39,9 @@ pub struct Config {
     pub locked_repo: String,
     pub dock_mode: String,             // "right" | "left" | "top" | "float"
     pub dock_pos_frac: f32,            // 0.0..=1.0 along docked edge
+    pub dock_mon_x: i32,               // monitor anchor X for edge-docked modes (-999999 = primary)
+    pub dock_mon_y: i32,               // monitor anchor Y for edge-docked modes (-999999 = primary)
+    pub auto_hide_pill: bool,          // auto-hide Right/Left/Top capsule like auto-hide taskbar
     pub float_x: i32,                  // screen X center for floating circle (-999999 = unset)
     pub float_y: i32,                  // screen Y center for floating circle (-999999 = unset)
     pub sync_rustyfiles_theme: bool,
@@ -69,6 +72,9 @@ impl Default for Config {
             locked_repo: String::new(),
             dock_mode: "right".into(),
             dock_pos_frac: 0.5,
+            dock_mon_x: -999999,
+            dock_mon_y: -999999,
+            auto_hide_pill: false,
             float_x: -999999,
             float_y: -999999,
             sync_rustyfiles_theme: true,
@@ -76,7 +82,7 @@ impl Default for Config {
             pure_black_notch: false,
             rustyfiles_theme_pick: "builtin:default".into(),
             theme_override: "dark".into(),
-            glass_style: "obsidian".into(),
+            glass_style: "liquid".into(),
             glass_opacity: 0.78,
             glass_sheen: 0.68,
             motion_preset: "dynamic".into(),
