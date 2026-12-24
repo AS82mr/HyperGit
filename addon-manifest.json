@@ -9,7 +9,9 @@
   "source": "https://github.com/AS82mr/HyperGit",
   "repository": "https://github.com/AS82mr/HyperGit",
   "icon": "https://raw.githubusercontent.com/AS82mr/HyperGit/main/assets/hypergit-256.png",
-  "description": "240Hz native GPUI Dynamic Island Source Control sidebar companion for RustyFiles — drag/snap anywhere (Right, Left, Top, or Floating Circle), full Git workflow, celebratory push animations, live RustyFiles theme syncing, and encrypted GitHub OAuth via Windows Credential Manager.",
+  "summary": "Git source control sidebar that follows your active folder in RustyFiles: stage, diff, commit, push, manage branches, revert single files from history, publish new repos, and keep GitHub signed in.",
+  "description": "A standalone Git companion that stays tucked at the edge of your screen (or floats anywhere) and tracks the folder you are viewing in RustyFiles. Review and stage changes, inspect syntax-colored diffs (or hold Diff to preview without losing your scroll), commit, amend, pull, push, switch branches, manage stashes, and roll back individual files from older commits. Organize multiple repos with search, stars, and groups; link uninitialized folders to GitHub with starter .gitignore/README/LICENSE and secret checks; and sign in once via encrypted Windows Credential Manager OAuth. Includes in-app updates and mirrors your RustyFiles theme and font.",
+  "usage": "Open HyperGit, then hover the screen edge (or click the floating pill) to expand it over your current RustyFiles folder. Press Ctrl+Alt+G to toggle from anywhere, Ctrl+Enter to commit, or Ctrl+Shift+Enter to commit and push. For an unlinked folder, click Publish to connect it to a new GitHub repo. Auto-hide, themes, and updates live in Settings.",
   "platform": ["windows-x64"],
   "engine": "rf-gpui (DirectX 11)",
   "launch": {
