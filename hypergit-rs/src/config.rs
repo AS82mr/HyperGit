@@ -1,7 +1,12 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+
+fn default_saved_groups() -> Vec<String> {
+    vec!["Work".into(), "Personal".into(), "OSS".into()]
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DockMode {
@@ -62,6 +67,10 @@ pub struct Config {
     pub show_untracked: bool,
     pub confirm_discard: bool,
     pub recent_repos: Vec<String>,
+    pub pinned_repos: Vec<String>,
+    pub repo_groups: HashMap<String, String>,
+    #[serde(default = "default_saved_groups")]
+    pub saved_groups: Vec<String>,
 }
 
 impl Default for Config {
@@ -95,6 +104,9 @@ impl Default for Config {
             show_untracked: true,
             confirm_discard: true,
             recent_repos: Vec::new(),
+            pinned_repos: Vec::new(),
+            repo_groups: HashMap::new(),
+            saved_groups: default_saved_groups(),
         }
     }
 }
@@ -102,6 +114,67 @@ impl Default for Config {
 impl Config {
     pub fn dock(&self) -> DockMode {
         DockMode::from_str(&self.dock_mode)
+    }
+
+    pub fn norm_repo_key(path: &str) -> String {
+        path.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase()
+    }
+
+    pub fn is_repo_pinned(&self, path: &str) -> bool {
+        let key = Self::norm_repo_key(path);
+        !key.is_empty() && self.pinned_repos.iter().any(|p| Self::norm_repo_key(p) == key)
+    }
+
+    pub fn toggle_repo_pin(&mut self, path: &str) -> bool {
+        let key = Self::norm_repo_key(path);
+        if key.is_empty() {
+            return false;
+        }
+        if let Some(pos) = self.pinned_repos.iter().position(|p| Self::norm_repo_key(p) == key) {
+            self.pinned_repos.remove(pos);
+            false
+        } else {
+            self.pinned_repos.insert(0, path.trim().to_string());
+            true
+        }
+    }
+
+    pub fn repo_group(&self, path: &str) -> Option<&str> {
+        let key = Self::norm_repo_key(path);
+        self.repo_groups.get(&key).map(|s| s.as_str()).filter(|s| !s.is_empty())
+    }
+
+    pub fn cycle_repo_group(&mut self, path: &str) -> Option<String> {
+        let key = Self::norm_repo_key(path);
+        if key.is_empty() {
+            return None;
+        }
+        if self.saved_groups.is_empty() {
+            self.saved_groups = default_saved_groups();
+        }
+        let next = match self.repo_groups.get(&key).map(|s| s.as_str()) {
+            None => Some(self.saved_groups[0].clone()),
+            Some(cur) => {
+                if let Some(idx) = self.saved_groups.iter().position(|g| g.eq_ignore_ascii_case(cur)) {
+                    if idx + 1 < self.saved_groups.len() {
+                        Some(self.saved_groups[idx + 1].clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(self.saved_groups[0].clone())
+                }
+            }
+        };
+        match next.clone() {
+            Some(g) => {
+                self.repo_groups.insert(key, g);
+            }
+            None => {
+                self.repo_groups.remove(&key);
+            }
+        }
+        next
     }
 }
 
@@ -165,5 +238,5 @@ pub fn add_recent_repo(cfg: &mut Config, repo: &str) {
     let norm = trimmed.to_ascii_lowercase();
     cfg.recent_repos.retain(|p| p.to_ascii_lowercase() != norm);
     cfg.recent_repos.insert(0, trimmed.to_string());
-    cfg.recent_repos.truncate(20);
+    cfg.recent_repos.truncate(40);
 }

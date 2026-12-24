@@ -179,6 +179,7 @@ pub mod platform {
     enum WinCmd {
         InitIsland { hwnd: isize, dock: DockMode, dock_frac: f32, dock_mon_x: i32, dock_mon_y: i32, float_x: i32, float_y: i32 },
         InitPopup { hwnd: isize, center_x: i32, center_y: i32, logical_w: f32, logical_h: f32, scale: f32 },
+        InitModal { hwnd: isize, center_x: i32, center_y: i32, logical_w: f32, logical_h: f32, scale: f32 },
         Move { hwnd: isize, x: i32, y: i32 },
         SetRegion { hwnd: isize, left: i32, top: i32, right: i32, bottom: i32, radius: i32 },
         ClearRegion { hwnd: isize, activate: bool },
@@ -217,6 +218,9 @@ pub mod platform {
             }
             WinCmd::InitPopup { hwnd, center_x, center_y, logical_w, logical_h, scale } => {
                 init_popup_sync(hwnd, center_x, center_y, logical_w, logical_h, scale);
+            }
+            WinCmd::InitModal { hwnd, center_x, center_y, logical_w, logical_h, scale } => {
+                init_modal_sync(hwnd, center_x, center_y, logical_w, logical_h, scale);
             }
             WinCmd::Move { hwnd, x, y } => {
                 if hwnd != 0 {
@@ -420,6 +424,67 @@ pub mod platform {
 
     pub fn init_popup_async(hwnd_raw: isize, center_x: i32, center_y: i32, logical_w: f32, logical_h: f32, scale: f32) {
         let _ = worker().send(WinCmd::InitPopup { hwnd: hwnd_raw, center_x, center_y, logical_w, logical_h, scale });
+    }
+
+    /// Configure a centered borderless topmost interactive modal (e.g. Publish / Link Repo wizard).
+    /// Intentionally omits `WS_EX_NOACTIVATE` and calls `SetForegroundWindow` so text inputs
+    /// accept keyboard typing and Ctrl+V paste natively.
+    pub fn init_modal_sync(hwnd_raw: isize, center_x: i32, center_y: i32, logical_w: f32, logical_h: f32, scale: f32) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        unsafe {
+            let h = HWND(hwnd_raw as *mut _);
+            let frame_bits = WS_CAPTION.0
+                | WS_BORDER.0
+                | WS_DLGFRAME.0
+                | WS_THICKFRAME.0
+                | WS_SYSMENU.0
+                | WS_MINIMIZEBOX.0
+                | WS_MAXIMIZEBOX.0;
+            let st = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+            let new_st = (st & !frame_bits) | WS_POPUP.0 | WS_CLIPSIBLINGS.0;
+
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+            let new_ex = (ex | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0)
+                & !(WS_EX_APPWINDOW.0 | WS_EX_WINDOWEDGE.0 | WS_EX_NOACTIVATE.0);
+
+            if new_st != st {
+                SetWindowLongPtrW(h, GWL_STYLE, new_st as isize);
+            }
+            if new_ex != ex {
+                SetWindowLongPtrW(h, GWL_EXSTYLE, new_ex as isize);
+            }
+
+            let cls = GetClassLongPtrW(h, GCL_STYLE);
+            if (cls as u32) & CS_DROPSHADOW.0 != 0 {
+                SetClassLongPtrW(h, GCL_STYLE, ((cls as u32) & !CS_DROPSHADOW.0) as isize);
+            }
+
+            let set_u32 = |attr: i32, val: u32| {
+                let _ = DwmSetWindowAttribute(h, DWMWINDOWATTRIBUTE(attr), &val as *const u32 as *const _, 4);
+            };
+            set_u32(DWMWA_WINDOW_CORNER_PREFERENCE_ID, DWMWCP_DONOTROUND.0 as u32);
+            set_u32(DWMWA_BORDER_COLOR_ID, DWMWA_COLOR_NONE);
+            set_u32(DWMWA_NCRENDERING_POLICY_ID, DWMNCRP_DISABLED.0 as u32);
+            set_u32(DWMWA_EXCLUDED_FROM_PEEK_ID, 1);
+
+            let (wa_l, wa_t, wa_r, wa_b) = work_area_for_point(center_x, center_y);
+            let wa_w = (wa_r - wa_l).max(320);
+            let wa_h = (wa_b - wa_t).max(240);
+            let sc = scale.max(0.5);
+            let tw = ((logical_w * sc).round() as i32).min(wa_w - 40).max(320);
+            let th = ((logical_h * sc).round() as i32).min(wa_h - 40).max(260);
+            let wx = wa_l + (wa_w - tw) / 2;
+            let wy = wa_t + (wa_h - th) / 2;
+            let _ = SetWindowPos(h, Some(HWND_TOPMOST), wx, wy, tw, th, SWP_FRAMECHANGED);
+            let _ = ShowWindow(h, SW_SHOWNORMAL);
+            let _ = SetForegroundWindow(h);
+        }
+    }
+
+    pub fn init_modal_async(hwnd_raw: isize, center_x: i32, center_y: i32, logical_w: f32, logical_h: f32, scale: f32) {
+        let _ = worker().send(WinCmd::InitModal { hwnd: hwnd_raw, center_x, center_y, logical_w, logical_h, scale });
     }
 
     pub fn init_island_async(hwnd_raw: isize, dock: DockMode, dock_frac: f32, dock_mon_x: i32, dock_mon_y: i32, float_x: i32, float_y: i32) {
