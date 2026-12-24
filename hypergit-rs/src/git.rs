@@ -768,3 +768,482 @@ pub fn switch_remote_https(root: &str, origin_url: &str) -> OpResult {
         OpResult::err("Origin is not a GitHub SSH remote.", false)
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitignoreTemplate {
+    Auto,
+    Rust,
+    Node,
+    Python,
+    Java,
+    DotNet,
+    General,
+    None,
+}
+
+impl GitignoreTemplate {
+    pub const ALL: [GitignoreTemplate; 8] = [
+        Self::Auto,
+        Self::Rust,
+        Self::Node,
+        Self::Python,
+        Self::Java,
+        Self::DotNet,
+        Self::General,
+        Self::None,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Rust => "Rust",
+            Self::Node => "Node",
+            Self::Python => "Python",
+            Self::Java => "Java",
+            Self::DotNet => ".NET",
+            Self::General => "General",
+            Self::None => "None",
+        }
+    }
+}
+
+pub fn detect_project_template(dir: &str) -> GitignoreTemplate {
+    let root = Path::new(dir);
+    if root.join("Cargo.toml").is_file() {
+        return GitignoreTemplate::Rust;
+    }
+    if root.join("package.json").is_file() {
+        return GitignoreTemplate::Node;
+    }
+    if root.join("pyproject.toml").is_file()
+        || root.join("requirements.txt").is_file()
+        || root.join("setup.py").is_file()
+    {
+        return GitignoreTemplate::Python;
+    }
+    if root.join("pom.xml").is_file()
+        || root.join("build.gradle").is_file()
+        || root.join("build.gradle.kts").is_file()
+    {
+        return GitignoreTemplate::Java;
+    }
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            if let Some(ext) = entry.path().extension().and_then(|s| s.to_str()) {
+                if ext.eq_ignore_ascii_case("csproj") || ext.eq_ignore_ascii_case("sln") {
+                    return GitignoreTemplate::DotNet;
+                }
+            }
+        }
+    }
+    GitignoreTemplate::General
+}
+
+pub fn template_gitignore_content(tpl: GitignoreTemplate) -> &'static str {
+    match tpl {
+        GitignoreTemplate::Rust => {
+            "/target/\nCargo.lock.bak\n**/*.rs.bk\n\n# Environment & Secrets\n.env\n.env.*\n*.pem\n*.key\n\n# IDE & OS\n.vscode/\n.idea/\n.DS_Store\nThumbs.db\n"
+        }
+        GitignoreTemplate::Node => {
+            "node_modules/\ndist/\nbuild/\n.next/\nout/\ncoverage/\n*.log\n\n# Environment & Secrets\n.env\n.env.*\n*.pem\n*.key\n\n# IDE & OS\n.vscode/\n.idea/\n.DS_Store\nThumbs.db\n"
+        }
+        GitignoreTemplate::Python => {
+            "__pycache__/\n*.py[cod]\n*$py.class\n.venv/\nvenv/\nenv/\ndist/\nbuild/\n*.egg-info/\n.pytest_cache/\n\n# Environment & Secrets\n.env\n.env.*\n*.pem\n*.key\n\n# IDE & OS\n.vscode/\n.idea/\n.DS_Store\nThumbs.db\n"
+        }
+        GitignoreTemplate::Java => {
+            "target/\nbuild/\n.gradle/\nout/\n*.class\n*.jar\n*.war\n*.log\n\n# Environment & Secrets\n.env\n.env.*\n*.pem\n*.key\n\n# IDE & OS\n.vscode/\n.idea/\n*.iml\n.DS_Store\nThumbs.db\n"
+        }
+        GitignoreTemplate::DotNet => {
+            "bin/\nobj/\n.vs/\n*.user\n*.suo\n*.cache\nTestResults/\n\n# Environment & Secrets\n.env\n.env.*\n*.pem\n*.key\n\n# IDE & OS\n.vscode/\n.idea/\n.DS_Store\nThumbs.db\n"
+        }
+        GitignoreTemplate::General | GitignoreTemplate::Auto => {
+            "# Environment & Secrets\n.env\n.env.*\n*.pem\n*.key\ncredentials.json\nsecrets.json\n\n# Build & Temp\n*.log\n*.tmp\n*.bak\n\n# IDE & OS\n.vscode/\n.idea/\n.DS_Store\nThumbs.db\n"
+        }
+        GitignoreTemplate::None => "",
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PreflightReport {
+    pub warnings: Vec<String>,
+    pub has_git: bool,
+    pub has_gitignore: bool,
+    pub has_readme: bool,
+    pub has_license: bool,
+    pub has_origin: bool,
+    pub detected: GitignoreTemplate,
+    pub file_count: usize,
+}
+
+impl Default for PreflightReport {
+    fn default() -> Self {
+        Self {
+            warnings: Vec::new(),
+            has_git: false,
+            has_gitignore: false,
+            has_readme: false,
+            has_license: false,
+            has_origin: false,
+            detected: GitignoreTemplate::General,
+            file_count: 0,
+        }
+    }
+}
+
+fn is_sensitive_filename(name_low: &str) -> bool {
+    matches!(
+        name_low,
+        ".env"
+            | ".env.local"
+            | ".env.production"
+            | ".env.development"
+            | "id_rsa"
+            | "id_ed25519"
+            | "credentials.json"
+            | "secrets.json"
+    ) || name_low.ends_with(".pem")
+        || name_low.ends_with(".key")
+        || name_low.ends_with(".p12")
+        || name_low.ends_with(".pfx")
+}
+
+pub fn scan_workspace_preflight(dir: &str) -> PreflightReport {
+    let root = Path::new(dir);
+    if !root.is_dir() {
+        return PreflightReport::default();
+    }
+    let has_git = root.join(".git").exists();
+    let has_gitignore = root.join(".gitignore").is_file();
+    let has_readme = root.join("README.md").is_file()
+        || root.join("README").is_file()
+        || root.join("readme.md").is_file();
+    let has_license = root.join("LICENSE").is_file() || root.join("LICENSE.md").is_file();
+    let has_origin = has_git
+        && run_git(&["remote", "get-url", "origin"], Some(dir))
+            .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+            .unwrap_or(false);
+    let detected = detect_project_template(dir);
+
+    let mut warnings = Vec::new();
+    let mut file_count = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    let mut scanned = 0usize;
+    const MAX_SCAN: usize = 3000;
+    const LARGE_FILE_BYTES: u64 = 50 * 1024 * 1024;
+
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if scanned >= MAX_SCAN {
+                break;
+            }
+            scanned += 1;
+            let p = entry.path();
+            let Some(name_os) = p.file_name() else {
+                continue;
+            };
+            let name = name_os.to_string_lossy();
+            let name_low = name.to_ascii_lowercase();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if matches!(
+                    name_low.as_str(),
+                    ".git"
+                        | "node_modules"
+                        | "target"
+                        | ".venv"
+                        | "venv"
+                        | "dist"
+                        | "build"
+                        | ".next"
+                        | "bin"
+                        | "obj"
+                ) {
+                    continue;
+                }
+                stack.push(p);
+                continue;
+            }
+            if ft.is_file() {
+                file_count += 1;
+                let rel = p
+                    .strip_prefix(root)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| name.to_string());
+                if is_sensitive_filename(&name_low) {
+                    let msg = format!("Sensitive file: {rel}");
+                    if warnings.len() < 6 && !warnings.contains(&msg) {
+                        warnings.push(msg);
+                    }
+                } else if let Ok(meta) = entry.metadata() {
+                    if meta.len() >= LARGE_FILE_BYTES {
+                        let mb = meta.len() as f64 / (1024.0 * 1024.0);
+                        let msg = format!("Large file ({mb:.0} MB): {rel} (GitHub cap is 100 MB)");
+                        if warnings.len() < 6 && !warnings.contains(&msg) {
+                            warnings.push(msg);
+                        }
+                    }
+                }
+            }
+        }
+        if scanned >= MAX_SCAN {
+            break;
+        }
+    }
+
+    PreflightReport {
+        warnings,
+        has_git,
+        has_gitignore,
+        has_readme,
+        has_license,
+        has_origin,
+        detected,
+        file_count,
+    }
+}
+
+pub fn is_valid_remote_url(raw: &str) -> bool {
+    let u = raw.trim();
+    if u.is_empty() {
+        return false;
+    }
+    if let Some(rest) = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://")) {
+        return rest.contains('/') && rest.len() > 4;
+    }
+    if let Some(rest) = u.strip_prefix("ssh://") {
+        return rest.contains('/') && rest.len() > 4;
+    }
+    if let Some(rest) = u.strip_prefix("git@") {
+        return rest.contains(':') && rest.len() > 4;
+    }
+    Path::new(u).is_dir()
+}
+
+fn mit_license_text(author: &str) -> String {
+    let who = if author.trim().is_empty() { "Author" } else { author.trim() };
+    format!(
+        "MIT License\n\nCopyright (c) 2026 {who}\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn publish_folder_to_remote(
+    dir: &str,
+    remote_url: &str,
+    branch: &str,
+    commit_msg: &str,
+    tpl: GitignoreTemplate,
+    create_gitignore: bool,
+    create_readme: bool,
+    create_license: bool,
+) -> OpResult {
+    let root = Path::new(dir);
+    if !root.is_dir() {
+        return OpResult::err("Target folder does not exist.", false);
+    }
+    let url = remote_url.trim();
+    if !is_valid_remote_url(url) {
+        return OpResult::err("Enter a valid remote URL (https://…, git@…, ssh://… or local bare repo path).", false);
+    }
+    let br = if branch.trim().is_empty() { "main" } else { branch.trim() };
+    let msg = if commit_msg.trim().is_empty() { "Initial commit" } else { commit_msg.trim() };
+
+    // Step 1: Initialize repository if missing
+    if !root.join(".git").exists() {
+        let init = run_git(&["init", "-b", br], Some(dir));
+        let ok = init.as_ref().map(|o| o.status.success()).unwrap_or(false);
+        if !ok {
+            let fb = to_op(run_git(&["init"], Some(dir)), "");
+            if !fb.ok {
+                return fb;
+            }
+            let _ = run_git(&["checkout", "-B", br], Some(dir));
+        }
+    }
+
+    // Step 2: Scaffold essentials without EVER overwriting existing files
+    if create_gitignore && !root.join(".gitignore").exists() {
+        let resolved = if tpl == GitignoreTemplate::Auto {
+            detect_project_template(dir)
+        } else {
+            tpl
+        };
+        let content = template_gitignore_content(resolved);
+        if !content.is_empty() {
+            if let Err(e) = std::fs::write(root.join(".gitignore"), content) {
+                return OpResult::err(format!("Could not write .gitignore: {e}"), false);
+            }
+        }
+    }
+    if create_readme
+        && !root.join("README.md").exists()
+        && !root.join("README").exists()
+        && !root.join("readme.md").exists()
+    {
+        let name = root.file_name().and_then(|s| s.to_str()).unwrap_or("Project");
+        let body = format!("# {name}\n\nProject description.\n");
+        if let Err(e) = std::fs::write(root.join("README.md"), body) {
+            return OpResult::err(format!("Could not write README.md: {e}"), false);
+        }
+    }
+    if create_license && !root.join("LICENSE").exists() && !root.join("LICENSE.md").exists() {
+        let author = run_git(&["config", "user.name"], Some(dir))
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        if let Err(e) = std::fs::write(root.join("LICENSE"), mit_license_text(&author)) {
+            return OpResult::err(format!("Could not write LICENSE: {e}"), false);
+        }
+    }
+
+    // Step 3: Set origin remote
+    let rem = set_remote(dir, url);
+    if !rem.ok {
+        return rem;
+    }
+
+    // Step 4: Ensure active branch name matches requested branch
+    let has_head = run_git(&["rev-parse", "--verify", "HEAD"], Some(dir))
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if has_head {
+        let _ = run_git(&["branch", "-M", br], Some(dir));
+    } else {
+        let sym = format!("refs/heads/{br}");
+        let _ = run_git(&["symbolic-ref", "HEAD", &sym], Some(dir));
+    }
+
+    // Step 5: Stage all and commit if needed (cleanly skips empty commit when HEAD exists and tree is clean)
+    let add = to_op(run_git(&["add", "-A"], Some(dir)), "");
+    if !add.ok {
+        return add;
+    }
+    let staged_clean = run_git(&["diff", "--cached", "--quiet"], Some(dir))
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_head || !staged_clean {
+        let cm = to_op(run_git(&["commit", "-m", msg], Some(dir)), "");
+        if !cm.ok {
+            return cm;
+        }
+    }
+
+    // Step 6: Push upstream
+    to_op(run_git(&["push", "-u", "origin", br], Some(dir)), &format!("Published to {br}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let d = std::env::temp_dir().join(format!("hypergit_test_{tag}_{nanos}"));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn detect_templates_accurately() {
+        let r_dir = make_temp_dir("rust");
+        std::fs::write(r_dir.join("Cargo.toml"), "[package]\nname='x'\n").unwrap();
+        assert_eq!(detect_project_template(r_dir.to_str().unwrap()), GitignoreTemplate::Rust);
+        let _ = std::fs::remove_dir_all(&r_dir);
+
+        let n_dir = make_temp_dir("node");
+        std::fs::write(n_dir.join("package.json"), "{}").unwrap();
+        assert_eq!(detect_project_template(n_dir.to_str().unwrap()), GitignoreTemplate::Node);
+        let _ = std::fs::remove_dir_all(&n_dir);
+
+        let p_dir = make_temp_dir("py");
+        std::fs::write(p_dir.join("pyproject.toml"), "").unwrap();
+        assert_eq!(detect_project_template(p_dir.to_str().unwrap()), GitignoreTemplate::Python);
+        let _ = std::fs::remove_dir_all(&p_dir);
+
+        let g_dir = make_temp_dir("gen");
+        std::fs::write(g_dir.join("notes.txt"), "hi").unwrap();
+        assert_eq!(detect_project_template(g_dir.to_str().unwrap()), GitignoreTemplate::General);
+        let _ = std::fs::remove_dir_all(&g_dir);
+    }
+
+    #[test]
+    fn preflight_detects_secrets_and_existing_files() {
+        let d = make_temp_dir("preflight");
+        std::fs::write(d.join(".env"), "API_KEY=secret").unwrap();
+        std::fs::write(d.join("README.md"), "# Hi").unwrap();
+        std::fs::write(d.join("Cargo.toml"), "[package]\nname='demo'\n").unwrap();
+        let rep = scan_workspace_preflight(d.to_str().unwrap());
+        assert_eq!(rep.detected, GitignoreTemplate::Rust);
+        assert!(rep.has_readme);
+        assert!(!rep.has_gitignore);
+        assert!(!rep.has_git);
+        assert!(rep.warnings.iter().any(|w| w.contains(".env")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn publish_folder_end_to_end_to_bare_remote() {
+        let bare = make_temp_dir("bare");
+        let work = make_temp_dir("work");
+        let bare_s = bare.to_str().unwrap();
+        let work_s = work.to_str().unwrap();
+
+        let init_bare = run_git(&["init", "--bare"], Some(bare_s)).unwrap();
+        assert!(init_bare.status.success());
+
+        std::fs::write(work.join("Cargo.toml"), "[package]\nname='demo'\n").unwrap();
+        std::fs::write(work.join("README.md"), "# Existing Custom Readme\n").unwrap();
+
+        let res = publish_folder_to_remote(
+            work_s,
+            bare_s,
+            "main",
+            "Initial publish test",
+            GitignoreTemplate::Auto,
+            true,
+            true,
+            true,
+        );
+        // Ensure local git identity exists in case CI/sandbox lacks global user.name/email
+        if !res.ok && res.message.to_ascii_lowercase().contains("author identity") {
+            let _ = run_git(&["config", "user.name", "HyperGit Test"], Some(work_s));
+            let _ = run_git(&["config", "user.email", "test@example.com"], Some(work_s));
+            let retry = publish_folder_to_remote(
+                work_s,
+                bare_s,
+                "main",
+                "Initial publish test",
+                GitignoreTemplate::Auto,
+                true,
+                true,
+                true,
+            );
+            assert!(retry.ok, "publish failed on retry: {}", retry.message);
+        } else {
+            assert!(res.ok, "publish failed: {}", res.message);
+        }
+
+        // Essentials scaffolded WITHOUT overwriting existing README.md
+        assert!(work.join(".gitignore").is_file());
+        assert!(work.join("LICENSE").is_file());
+        let readme = std::fs::read_to_string(work.join("README.md")).unwrap();
+        assert_eq!(readme, "# Existing Custom Readme\n");
+        let gi = std::fs::read_to_string(work.join(".gitignore")).unwrap();
+        assert!(gi.contains("/target/"));
+
+        // Verify commit actually reached bare remote on branch `main`
+        let log = run_git(&["--git-dir", bare_s, "log", "-n", "1", "--pretty=%s", "refs/heads/main"], None).unwrap();
+        assert!(log.status.success());
+        assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "Initial publish test");
+
+        let _ = std::fs::remove_dir_all(&work);
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+}

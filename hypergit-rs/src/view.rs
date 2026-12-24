@@ -12,6 +12,7 @@ use crate::auth::{self, AuthStatus};
 use crate::config::{self, Config, DockMode};
 use crate::diff_popup::{HoldDiffView, POPUP_H, POPUP_W};
 use crate::git::{self, BranchInfo, CommitInfo, FileItem, FileSection, OpResult, RepoStatus, StashInfo};
+use crate::publish_popup::{PUBLISH_H, PUBLISH_W, PublishRepoView};
 use crate::spring::{IslandRig, MotionPreset};
 use crate::theme::{self, CustomThemeDraft, Palette, ThemeEntry, ThemeSource};
 use crate::tracker::{RecentRepo, RustyFilesTracker};
@@ -121,7 +122,7 @@ enum ConfirmAction {
     DropStash(String),
 }
 
-fn display_path(raw: &str) -> String {
+pub(crate) fn display_path(raw: &str) -> String {
     if let Some(home) = dirs::home_dir() {
         let hs = home.to_string_lossy();
         let hs_clean = hs.trim_end_matches(['\\', '/']);
@@ -141,7 +142,7 @@ fn display_path(raw: &str) -> String {
     raw.to_string()
 }
 
-fn vec_icon(name: IconName, sz: f32, color: Hsla) -> AnyElement {
+pub(crate) fn vec_icon(name: IconName, sz: f32, color: Hsla) -> AnyElement {
     svg()
         .path(name.path())
         .size(px(sz))
@@ -150,7 +151,7 @@ fn vec_icon(name: IconName, sz: f32, color: Hsla) -> AnyElement {
         .into_any_element()
 }
 
-fn lerp_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
+pub(crate) fn lerp_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
     let k = t.clamp(0.0, 1.0);
     let mut dh = b.h - a.h;
     if dh > 0.5 { dh -= 1.0; }
@@ -321,7 +322,10 @@ pub struct HyperGitView {
     hold_preview_active: bool,
     hold_preview_gen: u64,
     hold_popup: Option<WindowHandle<HoldDiffView>>,
+    publish_popup: Option<WindowHandle<PublishRepoView>>,
 
+    repo_search_input: Entity<InputState>,
+    repo_filter: String,
     commit_input: Entity<InputState>,
     branch_input: Entity<InputState>,
     stash_input: Entity<InputState>,
@@ -359,6 +363,7 @@ impl HyperGitView {
         let available_themes = theme::list_all_themes(palette.dark);
         Self::apply_kit_theme(palette.dark, Some(window), cx);
 
+        let repo_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search repos, paths, groups…"));
         let commit_input = cx.new(|cx| InputState::new(window, cx).placeholder("Commit message (Ctrl+Enter)"));
         let branch_input = cx.new(|cx| InputState::new(window, cx).placeholder("New branch name…"));
         let stash_input = cx.new(|cx| InputState::new(window, cx).placeholder("Optional stash label…"));
@@ -371,9 +376,14 @@ impl HyperGitView {
         let theme_accent_input = cx.new(|cx| InputState::new(window, cx).placeholder("#7C8CFF"));
         let theme_bg_input = cx.new(|cx| InputState::new(window, cx).placeholder("#10141E"));
 
-        let subs = vec![cx.subscribe(&commit_input, |_this, _, _ev: &InputEvent, cx| {
-            cx.notify();
-        })];
+        let subs = vec![
+            cx.subscribe(&commit_input, |_this, _, _ev: &InputEvent, cx| {
+                cx.notify();
+            }),
+            cx.subscribe(&repo_search_input, |_this, _, _ev: &InputEvent, cx| {
+                cx.notify();
+            }),
+        ];
 
         let open_now = start_expanded || cfg.pinned_open;
         let start_tab = if start_accounts { Tab::Accounts } else { Tab::Changes };
@@ -439,6 +449,9 @@ impl HyperGitView {
             hold_preview_active: false,
             hold_preview_gen: 0,
             hold_popup: None,
+            publish_popup: None,
+            repo_search_input,
+            repo_filter: "all".into(),
             commit_input,
             branch_input,
             stash_input,
@@ -551,13 +564,15 @@ impl HyperGitView {
             || self.id_email_input.read(cx).focus_handle(cx).is_focused(window)
             || self.theme_name_input.read(cx).focus_handle(cx).is_focused(window)
             || self.theme_accent_input.read(cx).focus_handle(cx).is_focused(window)
-            || self.theme_bg_input.read(cx).focus_handle(cx).is_focused(window);
+            || self.theme_bg_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.repo_search_input.read(cx).focus_handle(cx).is_focused(window);
         any_input_focused
             || self.repo_popover
             || self.branch_popover
             || self.diff.is_some()
             || self.confirm.is_some()
             || self.hold_preview_active
+            || self.publish_popup.is_some()
             || self.active_slider.is_some()
             || self.busy
     }
@@ -1277,6 +1292,103 @@ impl HyperGitView {
         cx.notify();
     }
 
+    pub fn on_publish_closed(&mut self, cx: &mut Context<Self>) {
+        self.publish_popup = None;
+        cx.notify();
+    }
+
+    pub fn on_repo_published(&mut self, dir: String, cx: &mut Context<Self>) {
+        self.publish_popup = None;
+        self.cfg.locked_repo = dir.clone();
+        config::add_recent_repo(&mut self.cfg, &dir);
+        config::save(&self.cfg);
+        self.tab = Tab::Changes;
+        self.rig.set_tab(Tab::Changes as usize, self.motion_preset());
+        self.switch_repo(dir, cx);
+        self.notify_toast(
+            ToastKind::Push,
+            "Published to Remote!",
+            "Folder linked, committed & pushed upstream.",
+            false,
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn open_publish_wizard(&mut self, dir: String, cx: &mut Context<Self>) {
+        let target = dir.trim().to_string();
+        if target.is_empty() || !Path::new(&target).is_dir() {
+            self.toast("Open a valid folder first.", false, false, cx);
+            return;
+        }
+        if let Some(old) = self.publish_popup.take() {
+            let _ = old.update(cx, |_, w, _| w.remove_window());
+        }
+        self.repo_popover = false;
+        self.branch_popover = false;
+        self.rig.set_popover_open(false, self.motion_preset());
+
+        let (cur_x, cur_y) = platform::cursor_pos();
+        let (wa_l, wa_t, wa_r, wa_b) = platform::work_area_for_point(cur_x, cur_y);
+        let scale = self.scale.max(0.5);
+        let lw = PUBLISH_W.min((wa_r - wa_l) as f32 / scale - 40.0).max(360.0);
+        let lh = PUBLISH_H.min((wa_b - wa_t) as f32 / scale - 40.0).max(320.0);
+        let phys_w = (lw * scale).round() as i32;
+        let phys_h = (lh * scale).round() as i32;
+        let cx_logical = ((wa_l + (wa_r - wa_l - phys_w) / 2) as f32) / scale;
+        let cy_logical = ((wa_t + (wa_b - wa_t - phys_h) / 2) as f32) / scale;
+
+        let pal = self.palette.clone();
+        let reduced = self.motion_preset() == MotionPreset::Reduced;
+        let parent_weak = cx.weak_entity();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(cx_logical), px(cy_logical)),
+                size(px(lw), px(lh)),
+            ))),
+            kind: WindowKind::PopUp,
+            window_background: WindowBackgroundAppearance::Transparent,
+            titlebar: None,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            focus: true,
+            show: true,
+            inactive_frame_interval: None,
+            low_power_frame_interval: None,
+            thermal_frame_interval: None,
+            app_id: Some("HyperGitPublish".into()),
+            ..Default::default()
+        };
+
+        let opening = cx.open_window(options, move |window, cx| {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let hwnd_raw = window
+                .window_handle()
+                .ok()
+                .and_then(|h| match h.as_raw() {
+                    RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let sc = window.scale_factor();
+            window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+            platform::init_modal_async(hwnd_raw, cur_x, cur_y, lw, lh, sc);
+            cx.new(|cx| PublishRepoView::new(target, pal, reduced, parent_weak, window, cx))
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = opening.await {
+                let _ = this.update(cx, |v, cx| {
+                    v.publish_popup = Some(handle);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub fn is_hold_preview_active(&self) -> bool {
         self.hold_preview_active
     }
@@ -1893,11 +2005,21 @@ impl HyperGitView {
                             el.child(div().text_size(px(11.0)).text_color(p.text_muted).child(display_path(&dir)))
                         })
                         .when(!self.loading_repo && !self.active_dir.is_empty(), |el| {
-                            let d = self.active_dir.clone();
-                            el.child(self.primary_btn("init-repo", Some(IconName::GitBranch), "Initialize Git Repo", cx.listener(move |this, _, _, cx| {
-                                let d = d.clone();
-                                this.run_git_op(cx, move || git::init_repo(&d), false, false);
-                            })))
+                            let d_pub = self.active_dir.clone();
+                            let d_init = self.active_dir.clone();
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(self.primary_btn("publish-empty", Some(IconName::CloudUpload), "Publish to GitHub", cx.listener(move |this, _, _, cx| {
+                                        this.open_publish_wizard(d_pub.clone(), cx);
+                                    })))
+                                    .child(self.chip_btn("init-repo", Some(IconName::GitBranch), "Init Local", false, false, cx.listener(move |this, _, _, cx| {
+                                        let d = d_init.clone();
+                                        this.run_git_op(cx, move || git::init_repo(&d), false, false);
+                                    }))),
+                            )
                         })
                         .when(!self.recent_repos.is_empty(), |el| {
                             el.child(
@@ -2730,6 +2852,12 @@ impl HyperGitView {
                                     }))),
                             )
                             .child(div().p(px(7.0)).rounded(px(9.0)).bg(p.input_bg).text_size(px(10.6)).text_color(p.text_dim).truncate().child(if origin_url.is_empty() { "No origin remote configured".into() } else { origin_url.clone() }))
+                            .when(origin_url.is_empty() && !self.repo_root.is_empty(), |el| {
+                                let r_pub = self.repo_root.clone();
+                                el.child(self.primary_btn("acct-publish-wizard", Some(IconName::CloudUpload), "Guided Publish / Link to GitHub", cx.listener(move |this, _, _, cx| {
+                                    this.open_publish_wizard(r_pub.clone(), cx);
+                                })))
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -3866,7 +3994,7 @@ impl HyperGitView {
                                     .items_center()
                                     .justify_between()
                                     .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("HyperGit Native GPUI"))
-                                    .child(div().text_size(px(10.5)).text_color(p.text_muted).child("v0.9.1 · DX11 · 240Hz")),
+                                    .child(div().text_size(px(10.5)).text_color(p.text_muted).child("v1.0.0-beta.1 · DX11 · 240Hz")),
                             )
                             .child(div().text_size(px(10.8)).text_color(p.text_dim).child("Toggle anytime with Ctrl+Alt+G. Rendered natively on rf-gpui DirectX 11."))
                             .child(
@@ -4287,9 +4415,93 @@ impl HyperGitView {
                             }),
                     )
             })
-            // Repo Switcher Popover (animated spring bloom!)
+            // Repo Organizer Popover (search, ★ stars/pins, group tags, + Publish!)
             .when(self.repo_popover && pop_t > 0.02, |el| {
                 let y_off = 56.0 - 8.0 * (1.0 - pop_t.clamp(0.0, 1.0));
+                let search_q = self.repo_search_input.read(cx).value().trim().to_ascii_lowercase();
+                let active_filter = self.repo_filter.clone();
+                let publish_target = if !self.repo_root.is_empty() {
+                    self.repo_root.clone()
+                } else {
+                    self.active_dir.clone()
+                };
+
+                // Build unified deduplicated repo list from tracker + saved recents + pinned
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                let mut all_repos: Vec<(String, String, bool, Option<String>)> = Vec::new();
+                let mut push_repo = |raw: &str, name_hint: Option<&str>| {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return;
+                    }
+                    let key = Config::norm_repo_key(trimmed);
+                    if key.is_empty() || seen.contains(&key) {
+                        return;
+                    }
+                    if !Path::new(trimmed).is_dir() {
+                        return;
+                    }
+                    seen.insert(key);
+                    let nm = name_hint
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .or_else(|| Path::new(trimmed).file_name().and_then(|s| s.to_str()).map(|s| s.to_string()))
+                        .unwrap_or_else(|| trimmed.to_string());
+                    let pinned = self.cfg.is_repo_pinned(trimmed);
+                    let group = self.cfg.repo_group(trimmed).map(|s| s.to_string());
+                    all_repos.push((nm, trimmed.to_string(), pinned, group));
+                };
+                for r in &self.cfg.pinned_repos {
+                    push_repo(r, None);
+                }
+                for r in &self.recent_repos {
+                    push_repo(&r.path, Some(&r.name));
+                }
+                for r in &self.cfg.recent_repos {
+                    push_repo(r, None);
+                }
+                if !self.repo_root.is_empty() {
+                    push_repo(&self.repo_root, None);
+                }
+                // Pinned/starred float to top; preserve relative recency otherwise
+                all_repos.sort_by(|a, b| b.2.cmp(&a.2));
+
+                let filtered: Vec<_> = all_repos
+                    .into_iter()
+                    .filter(|(nm, path, pinned, grp)| {
+                        let pass_filter = match active_filter.as_str() {
+                            "all" => true,
+                            "starred" => *pinned,
+                            g => grp.as_deref().map(|x| x.eq_ignore_ascii_case(g)).unwrap_or(false),
+                        };
+                        if !pass_filter {
+                            return false;
+                        }
+                        if search_q.is_empty() {
+                            return true;
+                        }
+                        nm.to_ascii_lowercase().contains(&search_q)
+                            || path.to_ascii_lowercase().contains(&search_q)
+                            || grp.as_deref().map(|g| g.to_ascii_lowercase().contains(&search_q)).unwrap_or(false)
+                    })
+                    .collect();
+
+                let mut filter_chips: Vec<(String, String)> = vec![
+                    ("all".into(), "All".into()),
+                    ("starred".into(), "★ Starred".into()),
+                ];
+                for g in &self.cfg.saved_groups {
+                    filter_chips.push((g.to_ascii_lowercase(), g.clone()));
+                }
+                let star_gold = Hsla::from(rgb(0xFACC15));
+                let search_has_text = !search_q.is_empty();
+
+                let pop_bg = {
+                    let mut c = p.popover_bg;
+                    c.a = c.a.max(0.95);
+                    c
+                };
+
                 el.child(
                     div()
                         .absolute()
@@ -4299,68 +4511,230 @@ impl HyperGitView {
                         .opacity(pop_t.clamp(0.0, 1.0))
                         .p(px(10.0))
                         .rounded(px(15.0))
-                        .bg(p.popover_bg)
+                        .bg(pop_bg)
                         .border_1()
                         .border_color(p.border_strong)
                         .shadow_lg()
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(6.5))
+                        // Header row: Title + Publish + Auto Track RF
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .pb(px(4.0))
-                                .child(div().text_size(px(11.0)).font_weight(FontWeight::BOLD).text_color(p.text_dim).child("Repositories"))
-                                .child(self.chip_btn("auto-rf", Some(IconName::Sparkles), "Auto Track RF", true, false, cx.listener(|this, _, _, cx| {
-                                    this.cfg.track_rustyfiles = true;
-                                    this.cfg.locked_repo.clear();
-                                    config::save(&this.cfg);
-                                    this.repo_popover = false;
-                                    this.rig.set_popover_open(false, this.motion_preset());
-                                    this.toast("Tracking active RustyFiles folder", true, false, cx);
-                                    cx.spawn(async move |this, cx| {
-                                        let found = cx.background_executor().spawn(async move {
-                                            let mut tr = RustyFilesTracker::new();
-                                            tr.active_directory().0.and_then(|d| git::find_repo_root(&d)).unwrap_or_default()
-                                        }).await;
-                                        let _ = this.update(cx, |v, cx| {
-                                            if v.cfg.track_rustyfiles && v.cfg.locked_repo.is_empty() && found != v.repo_root {
-                                                v.switch_repo(found, cx);
-                                            }
-                                        });
-                                    }).detach();
-                                    cx.notify();
-                                }))),
+                                .gap(px(5.0))
+                                .child(div().text_size(px(11.4)).font_weight(FontWeight::BOLD).text_color(p.text_dim).child("Repositories"))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .when(!publish_target.is_empty(), |row| {
+                                            let pt = publish_target.clone();
+                                            row.child(self.chip_btn("pop-publish", Some(IconName::CloudUpload), "Publish", false, false, cx.listener(move |this, _, _, cx| {
+                                                this.open_publish_wizard(pt.clone(), cx);
+                                            })))
+                                        })
+                                        .child(self.chip_btn("auto-rf", Some(IconName::Sparkles), "Auto RF", true, false, cx.listener(|this, _, _, cx| {
+                                            this.cfg.track_rustyfiles = true;
+                                            this.cfg.locked_repo.clear();
+                                            config::save(&this.cfg);
+                                            this.repo_popover = false;
+                                            this.rig.set_popover_open(false, this.motion_preset());
+                                            this.toast("Tracking active RustyFiles folder", true, false, cx);
+                                            cx.spawn(async move |this, cx| {
+                                                let found = cx.background_executor().spawn(async move {
+                                                    let mut tr = RustyFilesTracker::new();
+                                                    tr.active_directory().0.and_then(|d| git::find_repo_root(&d)).unwrap_or_default()
+                                                }).await;
+                                                let _ = this.update(cx, |v, cx| {
+                                                    if v.cfg.track_rustyfiles && v.cfg.locked_repo.is_empty() && found != v.repo_root {
+                                                        v.switch_repo(found, cx);
+                                                    }
+                                                });
+                                            }).detach();
+                                            cx.notify();
+                                        }))),
+                                ),
                         )
-                        .children(self.recent_repos.iter().take(8).enumerate().map(|(i, r)| {
-                            let rp = r.path.clone();
-                            let active = r.path.eq_ignore_ascii_case(&self.repo_root);
+                        // Live Search Input
+                        .child(
                             div()
-                                .id(ElementId::Name(format!("rp-{i}").into()))
-                                .px(px(9.0))
-                                .py(px(6.5))
-                                .rounded(px(9.0))
-                                .bg(if active { p.accent_soft } else { Hsla::from(rgba(0)) })
-                                .cursor_pointer()
-                                .hover(|s| s.bg(p.surface_hover))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.cfg.locked_repo = rp.clone();
-                                    config::add_recent_repo(&mut this.cfg, &rp);
-                                    config::save(&this.cfg);
-                                    this.repo_popover = false;
-                                    this.rig.set_popover_open(false, this.motion_preset());
-                                    this.switch_repo(rp.clone(), cx);
-                                }))
-                                .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(if active { p.accent } else { p.text }).child(r.name.clone()))
-                                .child(div().text_size(px(10.0)).text_color(p.text_muted).truncate().child(display_path(&r.path)))
-                        })),
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .px(px(8.0))
+                                .py(px(1.5))
+                                .rounded(px(9.5))
+                                .bg(p.input_bg)
+                                .border_1()
+                                .border_color(p.border)
+                                .child(vec_icon(IconName::Search, 12.0, p.text_muted))
+                                .child(div().flex_1().min_w_0().child(Input::new(&self.repo_search_input).appearance(false)))
+                                .when(search_has_text, |row| {
+                                    row.child(self.mini_icon_btn("rp-search-clr", IconName::X, p.text_muted, cx.listener(|this, _, window, cx| {
+                                        this.repo_search_input.update(cx, |inp, cx| inp.set_value("", window, cx));
+                                        cx.notify();
+                                    })))
+                                }),
+                        )
+                        // Filter Chips (All | ★ Starred | Work | Personal | OSS)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(4.0))
+                                .children(filter_chips.into_iter().map(|(fk, flbl)| {
+                                    let is_act = active_filter.eq_ignore_ascii_case(&fk);
+                                    let fk_click = fk.clone();
+                                    let hov = p.surface_hover;
+                                    let hov_bdr = p.border_strong;
+                                    div()
+                                        .id(ElementId::Name(format!("rp-flt-{fk}").into()))
+                                        .px(px(7.5))
+                                        .py(px(2.5))
+                                        .rounded(px(99.0))
+                                        .bg(if is_act { p.accent_soft } else { p.input_bg })
+                                        .border_1()
+                                        .border_color(if is_act { p.accent_border } else { p.border })
+                                        .text_size(px(9.8))
+                                        .font_weight(if is_act { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                        .text_color(if is_act { p.accent } else { p.text_dim })
+                                        .cursor_pointer()
+                                        .hover(move |s| if is_act { s } else { s.bg(hov).border_color(hov_bdr) })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.repo_filter = fk_click.clone();
+                                            cx.notify();
+                                        }))
+                                        .child(flbl)
+                                })),
+                        )
+                        // Scrollable Filtered & Star-Sorted Repo List
+                        .child(
+                            div()
+                                .id("repo-pop-scroll")
+                                .max_h(px(280.0))
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .when(filtered.is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .py(px(14.0))
+                                            .flex()
+                                            .justify_center()
+                                            .text_size(px(11.0))
+                                            .text_color(p.text_muted)
+                                            .child("No matching repositories"),
+                                    )
+                                })
+                                .children(filtered.into_iter().enumerate().map(|(i, (rname, rpath, pinned, grp))| {
+                                    let rp_click = rpath.clone();
+                                    let rp_star = rpath.clone();
+                                    let rp_grp = rpath.clone();
+                                    let active = rpath.eq_ignore_ascii_case(&self.repo_root);
+                                    let has_grp = grp.is_some();
+                                    let grp_lbl = grp.unwrap_or_else(|| "+ Tag".into());
+                                    let hov_tag = p.surface_active;
+                                    let hov_tag_bdr = p.accent_border;
+                                    div()
+                                        .id(ElementId::Name(format!("rp-{i}").into()))
+                                        .px(px(7.0))
+                                        .py(px(6.0))
+                                        .rounded(px(9.0))
+                                        .bg(if active { p.accent_soft } else { Hsla::from(rgba(0)) })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.5))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(p.surface_hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.cfg.locked_repo = rp_click.clone();
+                                            config::add_recent_repo(&mut this.cfg, &rp_click);
+                                            config::save(&this.cfg);
+                                            this.repo_popover = false;
+                                            this.rig.set_popover_open(false, this.motion_preset());
+                                            this.switch_repo(rp_click.clone(), cx);
+                                        }))
+                                        .child(self.mini_icon_btn(
+                                            format!("rp-star-{i}"),
+                                            IconName::Star,
+                                            if pinned { star_gold } else { p.text_muted },
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let now_pin = this.cfg.toggle_repo_pin(&rp_star);
+                                                config::save(&this.cfg);
+                                                this.notify_toast(
+                                                    ToastKind::Info,
+                                                    if now_pin { "Starred repository" } else { "Unstarred repository" },
+                                                    "",
+                                                    false,
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.8))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(if active { p.accent } else { p.text })
+                                                        .truncate()
+                                                        .child(rname),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(9.8))
+                                                        .text_color(p.text_muted)
+                                                        .truncate()
+                                                        .child(display_path(&rpath)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(ElementId::Name(format!("rp-grp-{i}").into()))
+                                                .flex_shrink_0()
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(6.0))
+                                                .bg(if has_grp { p.accent_soft } else { p.input_bg })
+                                                .border_1()
+                                                .border_color(if has_grp { p.accent_border } else { p.border })
+                                                .text_size(px(9.2))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if has_grp { p.accent } else { p.text_muted })
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(hov_tag).border_color(hov_tag_bdr))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.cfg.cycle_repo_group(&rp_grp);
+                                                    config::save(&this.cfg);
+                                                    cx.notify();
+                                                }))
+                                                .child(grp_lbl),
+                                        )
+                                })),
+                        ),
                 )
             })
             // Branch Switcher Popover (animated spring bloom!)
             .when(self.branch_popover && pop_t > 0.02, |el| {
                 let y_off = 104.0 - 8.0 * (1.0 - pop_t.clamp(0.0, 1.0));
+                let pop_bg = {
+                    let mut c = p.popover_bg;
+                    c.a = c.a.max(0.95);
+                    c
+                };
+
                 el.child(
                     div()
                         .absolute()
@@ -4370,7 +4744,7 @@ impl HyperGitView {
                         .opacity(pop_t.clamp(0.0, 1.0))
                         .p(px(10.0))
                         .rounded(px(15.0))
-                        .bg(p.popover_bg)
+                        .bg(pop_bg)
                         .border_1()
                         .border_color(p.border_strong)
                         .shadow_lg()
