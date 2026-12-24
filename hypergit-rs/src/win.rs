@@ -10,7 +10,7 @@ pub mod platform {
     use std::thread;
     use std::time::Duration;
 
-    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT};
     use windows::Win32::Graphics::Dwm::{DWMNCRP_DISABLED, DWMWCP_DONOTROUND, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
     use windows::Win32::Graphics::Gdi::{
         ClientToScreen, CreateRectRgn, CreateRoundRectRgn, GetMonitorInfoW, HRGN, MONITOR_DEFAULTTONEAREST, MONITORINFO,
@@ -57,6 +57,16 @@ pub mod platform {
                 let h = CreateMutexW(None, false, PCWSTR(wide.as_ptr())).unwrap_or_default();
                 let already = GetLastError() == ERROR_ALREADY_EXISTS;
                 Self { _handle: h, is_first: !already }
+            }
+        }
+    }
+
+    impl Drop for SingleInstance {
+        fn drop(&mut self) {
+            if !self._handle.is_invalid() && !self._handle.0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self._handle);
+                }
             }
         }
     }
@@ -744,6 +754,35 @@ pub mod platform {
             };
             let _ = RegCloseKey(hkey);
             ok
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        #[test]
+        fn single_instance_releases_mutex_on_drop() {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let name = format!("Local\\HyperGit_Test_Mutex_{nanos}");
+
+            let first = SingleInstance::acquire(&name);
+            assert!(first.is_first, "first acquire must succeed");
+
+            let second = SingleInstance::acquire(&name);
+            assert!(!second.is_first, "second concurrent acquire must report existing");
+            drop(second);
+
+            // Re-acquiring while `first` is alive must still report existing
+            let third = SingleInstance::acquire(&name);
+            assert!(!third.is_first);
+            drop(third);
+
+            // Once `first` drops, CloseHandle frees the mutex so re-acquire succeeds
+            drop(first);
+            let after_drop = SingleInstance::acquire(&name);
+            assert!(after_drop.is_first, "acquire after all handles dropped must succeed");
         }
     }
 }

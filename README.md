@@ -73,7 +73,7 @@ Grab the pill/orb or header grip handle and drag across single, ultrawide, or mu
 
 ## Install (Prebuilt Binary)
 
-1. Download **`hypergit-1.0.2-x64.zip`** (or `hypergit.exe`) from [Releases](https://github.com/AS82mr/HyperGit/releases/latest).
+1. Download **`hypergit-1.0.3-x64.zip`** (or `hypergit.exe`) from [Releases](https://github.com/AS82mr/HyperGit/releases/latest).
 2. Optional: verify the SHA-256 hash against `SHA256SUMS.txt`.
 3. Launch `hypergit.exe` (single-instance, ~36 MB RAM, zero console window). Future updates install right from **Settings → Updates** (with optional auto-update & beta channel) without losing any settings, themes, or fonts.
 4. Optional CLI flags:

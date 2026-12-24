@@ -4335,7 +4335,7 @@ impl HyperGitView {
                                                 ))
                                                 .child(self.primary_btn(
                                                     "btn-upd-install",
-                                                    Some(IconName::CloudUpload),
+                                                    Some(IconName::ArrowDown),
                                                     if installing { "Updating…" } else { "Install & Restart" },
                                                     cx.listener(|this, _, _, cx| {
                                                         this.trigger_update_install(cx);

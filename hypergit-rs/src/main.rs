@@ -64,7 +64,6 @@ fn main() {
     if let Some(ref cfg_p) = config_override {
         config::set_override_path(std::path::PathBuf::from(cfg_p));
     }
-    updater::cleanup_old_binary();
 
     let wait_pid = args.iter().any(|a| a == "--wait-pid");
     let start_expanded = args.iter().any(|a| a == "--show" || a == "--accounts");
@@ -83,21 +82,28 @@ fn main() {
     };
 
     let _instance = if wait_pid {
-        let mut inst = win::platform::SingleInstance::acquire(&mutex_name);
+        let mut acquired = None;
         for _ in 0..60 {
+            let inst = win::platform::SingleInstance::acquire(&mutex_name);
             if inst.is_first {
+                acquired = Some(inst);
                 break;
             }
+            drop(inst);
             std::thread::sleep(Duration::from_millis(100));
-            inst = win::platform::SingleInstance::acquire(&mutex_name);
+        }
+        match acquired {
+            Some(inst) => inst,
+            None => return,
+        }
+    } else {
+        let inst = win::platform::SingleInstance::acquire(&mutex_name);
+        if !inst.is_first {
+            return;
         }
         inst
-    } else {
-        win::platform::SingleInstance::acquire(&mutex_name)
     };
-    if !_instance.is_first {
-        return;
-    }
+    updater::cleanup_old_binary();
 
     let initial_cfg = config::load();
     let initial_dock = initial_cfg.dock();
