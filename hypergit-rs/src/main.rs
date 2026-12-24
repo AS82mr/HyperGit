@@ -304,6 +304,7 @@ fn main() {
                                 let (wa_l, wa_t, wa_r, wa_b) = win::platform::work_area_for_point((l + r) / 2, (t + b) / 2);
                                 let on_this_mon = cx_px >= wa_l && cx_px < wa_r && cy_px >= wa_t && cy_px < wa_b;
                                 let auto_hide = v.cfg.auto_hide_pill && dock != DockMode::Float;
+                                let auto_hide_invis = auto_hide && v.cfg.auto_hide_invisible;
                                 let dwell_ms = if auto_hide { v.cfg.hover_dwell_ms.max(60) } else { v.cfg.hover_dwell_ms };
 
                                 match dock {
@@ -312,20 +313,24 @@ fn main() {
                                         let in_y = (cy_px as f32 - orb_screen_y).abs() <= pill_half;
                                         let dist_edge = (r - cx_px) as f32 / scale;
                                         let in_zone = on_this_mon && in_y && dist_edge >= 0.0;
-                                        let peek_dist = if auto_hide { 14.0 } else { 56.0 };
-                                        let target_pull = if in_zone && dist_edge <= peek_dist {
-                                            ((peek_dist - dist_edge.max(0.0)) / peek_dist.max(1.0)).clamp(0.0, 1.0)
+                                        if auto_hide_invis {
+                                            v.set_pill_reveal(0.0, cx);
                                         } else {
-                                            0.0
-                                        };
-                                        if auto_hide {
-                                            v.set_pill_reveal(if in_zone && dist_edge <= 20.0 { 1.0 } else { 0.0 }, cx);
+                                            let peek_dist = if auto_hide { 14.0 } else { 56.0 };
+                                            let target_pull = if in_zone && dist_edge <= peek_dist {
+                                                ((peek_dist - dist_edge.max(0.0)) / peek_dist.max(1.0)).clamp(0.0, 1.0)
+                                            } else {
+                                                0.0
+                                            };
+                                            if auto_hide {
+                                                v.set_pill_reveal(if in_zone && dist_edge <= 20.0 { 1.0 } else { 0.0 }, cx);
+                                            }
+                                            if (target_pull - last_pull).abs() > 0.04 {
+                                                last_pull = target_pull;
+                                                v.set_pill_pull(target_pull, cx);
+                                            }
                                         }
-                                        if (target_pull - last_pull).abs() > 0.04 {
-                                            last_pull = target_pull;
-                                            v.set_pill_pull(target_pull, cx);
-                                        }
-                                        let trigger_dist = if auto_hide { 10.0 } else { v.cfg.edge_hotzone_px + 6.0 };
+                                        let trigger_dist = if auto_hide_invis { 8.0 } else if auto_hide { 10.0 } else { v.cfg.edge_hotzone_px + 6.0 };
                                         let trigger = in_zone && dist_edge <= trigger_dist;
                                         if trigger {
                                             let start = *enter_since.get_or_insert(now);
@@ -344,20 +349,24 @@ fn main() {
                                         let in_y = (cy_px as f32 - orb_screen_y).abs() <= pill_half;
                                         let dist_edge = (cx_px - l) as f32 / scale;
                                         let in_zone = on_this_mon && in_y && dist_edge >= 0.0;
-                                        let peek_dist = if auto_hide { 14.0 } else { 56.0 };
-                                        let target_pull = if in_zone && dist_edge <= peek_dist {
-                                            ((peek_dist - dist_edge.max(0.0)) / peek_dist.max(1.0)).clamp(0.0, 1.0)
+                                        if auto_hide_invis {
+                                            v.set_pill_reveal(0.0, cx);
                                         } else {
-                                            0.0
-                                        };
-                                        if auto_hide {
-                                            v.set_pill_reveal(if in_zone && dist_edge <= 20.0 { 1.0 } else { 0.0 }, cx);
+                                            let peek_dist = if auto_hide { 14.0 } else { 56.0 };
+                                            let target_pull = if in_zone && dist_edge <= peek_dist {
+                                                ((peek_dist - dist_edge.max(0.0)) / peek_dist.max(1.0)).clamp(0.0, 1.0)
+                                            } else {
+                                                0.0
+                                            };
+                                            if auto_hide {
+                                                v.set_pill_reveal(if in_zone && dist_edge <= 20.0 { 1.0 } else { 0.0 }, cx);
+                                            }
+                                            if (target_pull - last_pull).abs() > 0.04 {
+                                                last_pull = target_pull;
+                                                v.set_pill_pull(target_pull, cx);
+                                            }
                                         }
-                                        if (target_pull - last_pull).abs() > 0.04 {
-                                            last_pull = target_pull;
-                                            v.set_pill_pull(target_pull, cx);
-                                        }
-                                        let trigger_dist = if auto_hide { 10.0 } else { v.cfg.edge_hotzone_px + 6.0 };
+                                        let trigger_dist = if auto_hide_invis { 8.0 } else if auto_hide { 10.0 } else { v.cfg.edge_hotzone_px + 6.0 };
                                         let trigger = in_zone && dist_edge <= trigger_dist;
                                         if trigger {
                                             let start = *enter_since.get_or_insert(now);
@@ -376,20 +385,24 @@ fn main() {
                                         let in_x = (cx_px as f32 - orb_screen_x).abs() <= pill_half;
                                         let dist_edge = (cy_px - t) as f32 / scale;
                                         let in_zone = on_this_mon && in_x && dist_edge >= 0.0;
-                                        let peek_dist = if auto_hide { 14.0 } else { 60.0 };
-                                        let target_pull = if in_zone && dist_edge <= peek_dist {
-                                            ((peek_dist - dist_edge.max(0.0)) / peek_dist.max(1.0)).clamp(0.0, 1.0)
+                                        if auto_hide_invis {
+                                            v.set_pill_reveal(0.0, cx);
                                         } else {
-                                            0.0
-                                        };
-                                        if auto_hide {
-                                            v.set_pill_reveal(if in_zone && dist_edge <= 20.0 { 1.0 } else { 0.0 }, cx);
+                                            let peek_dist = if auto_hide { 14.0 } else { 60.0 };
+                                            let target_pull = if in_zone && dist_edge <= peek_dist {
+                                                ((peek_dist - dist_edge.max(0.0)) / peek_dist.max(1.0)).clamp(0.0, 1.0)
+                                            } else {
+                                                0.0
+                                            };
+                                            if auto_hide {
+                                                v.set_pill_reveal(if in_zone && dist_edge <= 20.0 { 1.0 } else { 0.0 }, cx);
+                                            }
+                                            if (target_pull - last_pull).abs() > 0.04 {
+                                                last_pull = target_pull;
+                                                v.set_pill_pull(target_pull, cx);
+                                            }
                                         }
-                                        if (target_pull - last_pull).abs() > 0.04 {
-                                            last_pull = target_pull;
-                                            v.set_pill_pull(target_pull, cx);
-                                        }
-                                        let trigger_dist = if auto_hide { 10.0 } else { v.cfg.edge_hotzone_px + 12.0 };
+                                        let trigger_dist = if auto_hide_invis { 8.0 } else if auto_hide { 10.0 } else { v.cfg.edge_hotzone_px + 12.0 };
                                         let trigger = in_zone && dist_edge <= trigger_dist;
                                         if trigger {
                                             let start = *enter_since.get_or_insert(now);

@@ -47,6 +47,7 @@ pub struct Config {
     pub dock_mon_x: i32,               // monitor anchor X for edge-docked modes (-999999 = primary)
     pub dock_mon_y: i32,               // monitor anchor Y for edge-docked modes (-999999 = primary)
     pub auto_hide_pill: bool,          // auto-hide Right/Left/Top capsule like auto-hide taskbar
+    pub auto_hide_invisible: bool,     // completely hide edge capsule (zero thin line) until edge hover
     pub float_x: i32,                  // screen X center for floating circle (-999999 = unset)
     pub float_y: i32,                  // screen Y center for floating circle (-999999 = unset)
     pub sync_rustyfiles_theme: bool,
@@ -84,6 +85,7 @@ impl Default for Config {
             dock_mon_x: -999999,
             dock_mon_y: -999999,
             auto_hide_pill: false,
+            auto_hide_invisible: false,
             float_x: -999999,
             float_y: -999999,
             sync_rustyfiles_theme: true,

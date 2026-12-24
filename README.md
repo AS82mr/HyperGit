@@ -4,8 +4,7 @@
 
 <br />
 
-[![Stable Release](https://img.shields.io/github/v/release/AS82mr/HyperGit?style=flat-square&color=00B7C3&label=stable)](https://github.com/AS82mr/HyperGit/releases/latest)
-[![Beta Pre-Release](https://img.shields.io/github/v/release/AS82mr/HyperGit?include_prereleases&style=flat-square&color=FACC15&label=beta)](https://github.com/AS82mr/HyperGit/releases)
+[![Release](https://img.shields.io/github/v/release/AS82mr/HyperGit?style=flat-square&color=00B7C3&label=release)](https://github.com/AS82mr/HyperGit/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-windows--x64-1e293b?style=flat-square)](https://github.com/AS82mr/HyperGit/releases)
 [![Engine](https://img.shields.io/badge/UI-rf--gpui%20%C2%B7%20DX11%20%C2%B7%20240Hz-0e7490?style=flat-square)](https://github.com/gelenmedya/rf-gpui)
 [![License](https://img.shields.io/badge/license-MIT-334155?style=flat-square)](LICENSE)
@@ -48,8 +47,8 @@ One clean **`Sync with RustyFiles`** switch mirrors Dark/Light/System mode, inst
   <img src="assets/themes-studio.png" alt="Appearance, Honest Surface Styles and Custom Theme Studio" width="92%" />
 </div>
 
-### 4-Way Drag &amp; Drop + Pure Black MacBook Notch
-Grab the pill/orb or header grip handle and drag across single, ultrawide, or multi-monitor setups. Snap flush (`0 px`) to **Top**, **Right**, or **Left** — or drop mid-screen as a **Floating Circle Orb**. Toggle **Pure Black Notch** for a `#000000` borderless island with minimal indicators only.
+### 4-Way Drag &amp; Drop, Auto-Hide &amp; Pure Black MacBook Notch
+Grab the pill/orb or header grip handle and drag across single, ultrawide, or multi-monitor setups. Snap flush (`0 px`) to **Top**, **Right**, or **Left** — or drop mid-screen as a **Floating Circle Orb**. Toggle **Pure Black Notch** for a `#000000` borderless island, or enable **Auto-hide edge capsule** (with an optional **`Hide completely (no edge line)`** sub-toggle for zero visible pixels until you touch that monitor's edge or press `Ctrl+Alt+G`).
 
 <div align="center">
   <img src="assets/notch-and-orb.png" alt="Pure Black MacBook Notch, Floating Circle Orb, and Right Edge Capsule" width="96%" />
@@ -66,13 +65,15 @@ Grab the pill/orb or header grip handle and drag across single, ultrawide, or mu
 | **Zero-alt-tab code review** | Click any commit hash or external-link icon to jump straight to that commit on GitHub, GitLab, Bitbucket, Codeberg, Gitea, or Forgejo. |
 | **Ultrawide / multi-monitor focus** | Dock as a sleek **Top Pure Black Notch** or park a minimal **Floating Circle Orb** wherever your eyes sit naturally. |
 | **Multi-account GitHub dev** | Bind a work account to one repo and a personal account to another using encrypted Windows Credential Manager OAuth — zero password prompts. |
-| **Standalone (no RustyFiles)** | Runs smoothly on its own with built-in themes, 5 honest surface styles (`Obsidian`, `Liquid`, `Tint`, `Solid`, `OLED`), and the inline **Custom Theme Studio**. |
+| **Guided Publish to GitHub** | Click **Publish** right in the top strip, Changes tab, or Repositories popover on any local/unlinked folder — 1-click GitHub new-repo link, auto-detected `.gitignore` / `README.md` / `LICENSE` (never overwrites), `.env` &amp; `>50 MB` safety scan, and atomic `Link & Push`. |
+| **Repo Organizer** | Live search, **`All` / `★ Starred` / `Work` / `Personal` / `OSS`** filter chips, star pinning to float favorites, and clickable group tags inside the Repositories popover. |
+| **Standalone (no RustyFiles)** | Runs smoothly on its own with built-in themes (incl. **Yellow + Black Pitch Black**), 5 surface styles (`Liquid`, `Obsidian`, `Tint`, `Solid`, `OLED`), and the **6-token HSV Custom Theme Studio**. |
 
 ---
 
 ## Install (Prebuilt Binary)
 
-1. Download **`hypergit-0.9.1-x64.zip`** (or `hypergit.exe`) from [Releases](https://github.com/AS82mr/HyperGit/releases/latest).
+1. Download **`hypergit-1.0.1-x64.zip`** (or `hypergit.exe`) from [Releases](https://github.com/AS82mr/HyperGit/releases/latest).
 2. Optional: verify the SHA-256 hash against `SHA256SUMS.txt`.
 3. Launch `hypergit.exe` (single-instance, ~36 MB RAM, zero console window).
 4. Optional CLI flags:

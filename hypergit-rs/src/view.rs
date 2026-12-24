@@ -700,6 +700,7 @@ impl HyperGitView {
                 false,
                 self.cfg.pure_black_notch,
                 self.cfg.auto_hide_pill,
+                self.cfg.auto_hide_invisible,
                 self.orb_cx,
                 self.orb_cy,
                 self.cfg.pill_height_px,
@@ -724,6 +725,7 @@ impl HyperGitView {
             self.hwnd,
             DockMode::Float,
             true,
+            false,
             false,
             false,
             self.orb_cx,
@@ -782,6 +784,7 @@ impl HyperGitView {
             false,
             self.cfg.pure_black_notch,
             self.cfg.auto_hide_pill,
+            self.cfg.auto_hide_invisible,
             ocx,
             ocy,
             self.cfg.pill_height_px,
@@ -2060,6 +2063,10 @@ impl HyperGitView {
 
         let amend = self.amend;
         let row_count = self.flat_rows.len();
+        let has_origin = !st.origin_url.trim().is_empty();
+        let pub_root_banner = st.repo_root.clone();
+        let pub_root_commit = st.repo_root.clone();
+        let pub_root_clean = st.repo_root.clone();
 
         div()
             .flex_1()
@@ -2068,6 +2075,48 @@ impl HyperGitView {
             .flex_col()
             .gap(px(10.0))
             .p(px(12.0))
+            .when(!has_origin, |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(12.0))
+                        .bg(p.accent_soft)
+                        .border_1()
+                        .border_color(p.accent_border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(vec_icon(IconName::CloudUpload, 13.5, p.accent))
+                                .child(
+                                    div()
+                                        .text_size(px(10.8))
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child("Local repo · Not published yet"),
+                                ),
+                        )
+                        .child(self.chip_btn(
+                            "btn-changes-publish",
+                            Some(IconName::CloudUpload),
+                            "Publish",
+                            true,
+                            false,
+                            cx.listener(move |this, _, _, cx| {
+                                this.open_publish_wizard(pub_root_banner.clone(), cx);
+                            }),
+                        )),
+                )
+            })
             .when(!st.in_progress.is_empty(), |el| {
                 el.child(
                     div()
@@ -2150,9 +2199,16 @@ impl HyperGitView {
                                     .child(self.primary_btn("btn-commit", Some(IconName::GitCommitHorizontal), "Commit", cx.listener(|this, _, _, cx| {
                                         this.do_commit(false, cx);
                                     })))
-                                    .child(self.chip_btn("btn-commit-push", Some(IconName::ArrowUp), "Push", true, false, cx.listener(|this, _, _, cx| {
-                                        this.do_commit(true, cx);
-                                    }))),
+                                    .when(has_origin, |row| {
+                                        row.child(self.chip_btn("btn-commit-push", Some(IconName::ArrowUp), "Push", true, false, cx.listener(|this, _, _, cx| {
+                                            this.do_commit(true, cx);
+                                        })))
+                                    })
+                                    .when(!has_origin, |row| {
+                                        row.child(self.chip_btn("btn-commit-publish", Some(IconName::CloudUpload), "Publish", true, false, cx.listener(move |this, _, _, cx| {
+                                            this.open_publish_wizard(pub_root_commit.clone(), cx);
+                                        })))
+                                    }),
                             ),
                     ),
             )
@@ -2187,6 +2243,11 @@ impl HyperGitView {
                         .border_color(p.border)
                         .child(vec_icon(IconName::CircleCheck, 24.0, p.ok))
                         .child(div().text_size(px(12.8)).font_weight(FontWeight::MEDIUM).text_color(p.text).child("Working tree clean"))
+                        .when(!has_origin, |col| {
+                            col.child(self.primary_btn("btn-clean-publish", Some(IconName::CloudUpload), "Publish to GitHub", cx.listener(move |this, _, _, cx| {
+                                this.open_publish_wizard(pub_root_clean.clone(), cx);
+                            })))
+                        })
                         .child(self.chip_btn("undo-clean", Some(IconName::Undo2), "Undo last commit", false, false, cx.listener(|this, _, _, cx| {
                             this.confirm = Some(("Undo last commit? (Changes stay staged)".into(), ConfirmAction::UndoCommit));
                             cx.notify();
@@ -3012,6 +3073,8 @@ impl HyperGitView {
         let t_notch = self.rig.sample_toggle("set-notch-black", self.cfg.pure_black_notch, preset, now);
         let t_rf = self.rig.sample_toggle("set-rf", self.cfg.track_rustyfiles, preset, now);
         let t_autohide = self.rig.sample_toggle("set-autohide", self.cfg.auto_hide_pill, preset, now);
+        let autohide_sub_t = self.rig.sample_toggle("set-autohide-sub", self.cfg.auto_hide_pill, preset, now);
+        let t_autohide_invis = self.rig.sample_toggle("set-autohide-invis", self.cfg.auto_hide_invisible, preset, now);
         let t_auto = self.rig.sample_toggle("set-auto", autostart, preset, now);
         let t_untr = self.rig.sample_toggle("set-untr", self.cfg.show_untracked, preset, now);
         let t_conf = self.rig.sample_toggle("set-conf", self.cfg.confirm_discard, preset, now);
@@ -3900,9 +3963,61 @@ impl HyperGitView {
                                     this.sync_dock_geometry(this.scale, true, cx);
                                 }
                                 let msg = if this.cfg.auto_hide_pill { "Auto-hide enabled" } else { "Auto-hide disabled" };
-                                this.notify_toast(ToastKind::Info, msg, "Touch the docked edge to peek & expand.", false, cx);
+                                let sub = if this.cfg.auto_hide_pill && this.cfg.auto_hide_invisible {
+                                    "Completely hidden — hover screen edge or Ctrl+Alt+G."
+                                } else {
+                                    "Touch the docked edge to peek & expand."
+                                };
+                                this.notify_toast(ToastKind::Info, msg, sub, false, cx);
                                 cx.notify();
                             })))
+                            .when(autohide_sub_t > 0.02, |el| {
+                                let sh = (46.0 * autohide_sub_t).max(0.0);
+                                el.child(
+                                    div()
+                                        .h(px(sh))
+                                        .overflow_hidden()
+                                        .opacity(autohide_sub_t)
+                                        .pl(px(12.0))
+                                        .ml(px(6.0))
+                                        .border_l_2()
+                                        .border_color(p.accent_border)
+                                        .flex()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(self.setting_toggle(
+                                                    "set-autohide-invis",
+                                                    "Hide completely (no edge line)",
+                                                    Some("Invisible when tucked — hover edge or Ctrl+Alt+G"),
+                                                    self.cfg.auto_hide_invisible,
+                                                    t_autohide_invis,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.cfg.auto_hide_invisible = !this.cfg.auto_hide_invisible;
+                                                        config::save(&this.cfg);
+                                                        if !this.expanded && this.cfg.auto_hide_pill {
+                                                            this.rig.set_pill_reveal(0.0, this.motion_preset());
+                                                            this.sync_dock_geometry(this.scale, true, cx);
+                                                        }
+                                                        let msg = if this.cfg.auto_hide_invisible {
+                                                            "Completely hidden when tucked"
+                                                        } else {
+                                                            "Thin edge line restored"
+                                                        };
+                                                        let sub = if this.cfg.auto_hide_invisible {
+                                                            "Zero visible pixels — hover docked edge or press Ctrl+Alt+G."
+                                                        } else {
+                                                            "Shows a subtle edge sliver while auto-hidden."
+                                                        };
+                                                        this.notify_toast(ToastKind::Info, msg, sub, false, cx);
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        ),
+                                )
+                            })
                             .child(self.setting_toggle("set-auto", "Launch at Windows sign-in", None, autostart, t_auto, cx.listener(move |this, _, _, cx| {
                                 let ok = platform::set_autostart(!autostart);
                                 this.toast(if ok && !autostart { "Auto-start enabled" } else { "Auto-start disabled" }, ok, false, cx);
@@ -3994,7 +4109,7 @@ impl HyperGitView {
                                     .items_center()
                                     .justify_between()
                                     .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("HyperGit Native GPUI"))
-                                    .child(div().text_size(px(10.5)).text_color(p.text_muted).child("v1.0.0-beta.1 · DX11 · 240Hz")),
+                                    .child(div().text_size(px(10.5)).text_color(p.text_muted).child("v1.0.1 · DX11 · 240Hz")),
                             )
                             .child(div().text_size(px(10.8)).text_color(p.text_dim).child("Toggle anytime with Ctrl+Alt+G. Rendered natively on rf-gpui DirectX 11."))
                             .child(
@@ -4247,6 +4362,8 @@ impl HyperGitView {
                 let r_pull = st.repo_root.clone();
                 let r_push = st.repo_root.clone();
                 let r_fetch = st.repo_root.clone();
+                let r_pub = st.repo_root.clone();
+                let has_origin = !st.origin_url.trim().is_empty();
                 let br_push = st.branch.clone();
                 let set_up = self.cfg.default_push_set_upstream;
 
@@ -4304,18 +4421,25 @@ impl HyperGitView {
                                 .flex()
                                 .items_center()
                                 .gap(px(4.0))
-                                .child(self.chip_btn("btn-pull", Some(IconName::ArrowDown), "Pull", false, false, cx.listener(move |this, _, _, cx| {
-                                    let r = r_pull.clone();
-                                    this.run_git_op(cx, move || git::pull(&r), true, false);
-                                })))
-                                .child(self.chip_btn("btn-push", Some(IconName::ArrowUp), "Push", true, false, cx.listener(move |this, _, _, cx| {
-                                    let (r, br) = (r_push.clone(), br_push.clone());
-                                    this.run_git_op(cx, move || git::push(&r, &br, set_up), true, false);
-                                })))
-                                .child(self.icon_btn("btn-fetch", IconName::RotateCcw, p.text_dim, false, cx.listener(move |this, _, _, cx| {
-                                    let r = r_fetch.clone();
-                                    this.run_git_op(cx, move || git::fetch(&r), false, false);
-                                }))),
+                                .when(!has_origin, |row| {
+                                    row.child(self.primary_btn("btn-strip-publish", Some(IconName::CloudUpload), "Publish", cx.listener(move |this, _, _, cx| {
+                                        this.open_publish_wizard(r_pub.clone(), cx);
+                                    })))
+                                })
+                                .when(has_origin, |row| {
+                                    row.child(self.chip_btn("btn-pull", Some(IconName::ArrowDown), "Pull", false, false, cx.listener(move |this, _, _, cx| {
+                                        let r = r_pull.clone();
+                                        this.run_git_op(cx, move || git::pull(&r), true, false);
+                                    })))
+                                    .child(self.chip_btn("btn-push", Some(IconName::ArrowUp), "Push", true, false, cx.listener(move |this, _, _, cx| {
+                                        let (r, br) = (r_push.clone(), br_push.clone());
+                                        this.run_git_op(cx, move || git::push(&r, &br, set_up), true, false);
+                                    })))
+                                    .child(self.icon_btn("btn-fetch", IconName::RotateCcw, p.text_dim, false, cx.listener(move |this, _, _, cx| {
+                                        let r = r_fetch.clone();
+                                        this.run_git_op(cx, move || git::fetch(&r), false, false);
+                                    })))
+                                }),
                         ),
                 )
             })
@@ -5134,6 +5258,7 @@ impl Render for HyperGitView {
                     false,
                     self.cfg.pure_black_notch,
                     self.cfg.auto_hide_pill,
+                    self.cfg.auto_hide_invisible,
                     self.orb_cx,
                     self.orb_cy,
                     self.cfg.pill_height_px,
@@ -5286,10 +5411,11 @@ impl Render for HyperGitView {
         // Compute capsule position inside the HWND so collapsed pill sits EXACTLY at `(orb_cx, orb_cy)`
         // and morphs smoothly into the expanded panel with 0px gap on Right / Left / Top edges!
         let hide_eff = if w_clamped > 0.05 { 1.0 } else { reveal };
+        let invis_tucked = self.cfg.auto_hide_pill && self.cfg.auto_hide_invisible && dock != DockMode::Float && w_clamped < 0.05;
         let (cap_left, cap_top) = match dock {
             DockMode::Right => {
                 let right_gap = 12.0 * w_clamped;
-                let tuck = (cur_w - 3.0).max(0.0) * (1.0 - hide_eff);
+                let tuck = if invis_tucked { cur_w + 8.0 } else { (cur_w - 3.0).max(0.0) * (1.0 - hide_eff) };
                 let left = win_w - right_gap - cur_w + tuck;
                 let cy_rest = self.orb_cy.clamp(pill_h * 0.5 + 4.0, win_h - pill_h * 0.5 - 4.0);
                 let cy = cy_rest + ((win_h * 0.5) - cy_rest) * h_clamped;
@@ -5297,14 +5423,14 @@ impl Render for HyperGitView {
             }
             DockMode::Left => {
                 let left_gap = 12.0 * w_clamped;
-                let tuck = (cur_w - 3.0).max(0.0) * (1.0 - hide_eff);
+                let tuck = if invis_tucked { cur_w + 8.0 } else { (cur_w - 3.0).max(0.0) * (1.0 - hide_eff) };
                 let cy_rest = self.orb_cy.clamp(pill_h * 0.5 + 4.0, win_h - pill_h * 0.5 - 4.0);
                 let cy = cy_rest + ((win_h * 0.5) - cy_rest) * h_clamped;
                 (left_gap - tuck, (cy - cur_h * 0.5).clamp(2.0, (win_h - cur_h - 2.0).max(2.0)))
             }
             DockMode::Top => {
                 let top_gap = 12.0 * w_clamped;
-                let tuck = (cur_h - 3.0).max(0.0) * (1.0 - hide_eff);
+                let tuck = if invis_tucked { cur_h + 8.0 } else { (cur_h - 3.0).max(0.0) * (1.0 - hide_eff) };
                 let cx_rest = self.orb_cx.clamp(pill_w * 0.5 + 4.0, win_w - pill_w * 0.5 - 4.0);
                 let cx = cx_rest + ((win_w * 0.5) - cx_rest) * w_clamped;
                 ((cx - cur_w * 0.5).clamp(2.0, (win_w - cur_w - 2.0).max(2.0)), top_gap - tuck)
@@ -5344,6 +5470,7 @@ impl Render for HyperGitView {
             .top(px(cap_top))
             .w(px(cur_w))
             .h(px(cur_h))
+            .when(invis_tucked, |el| el.opacity(0.0))
             .bg(if pure_collapsed { rgb(0x000000).into() } else if w_clamped > 0.08 { p.panel_bg } else { p.pill_bg })
             .when(!pure_collapsed, |el| el.border_1().border_color(pill_border))
             .overflow_hidden()

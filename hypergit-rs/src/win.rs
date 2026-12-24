@@ -13,7 +13,7 @@ pub mod platform {
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT};
     use windows::Win32::Graphics::Dwm::{DWMNCRP_DISABLED, DWMWCP_DONOTROUND, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
     use windows::Win32::Graphics::Gdi::{
-        ClientToScreen, CreateRoundRectRgn, GetMonitorInfoW, HRGN, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+        ClientToScreen, CreateRectRgn, CreateRoundRectRgn, GetMonitorInfoW, HRGN, MONITOR_DEFAULTTONEAREST, MONITORINFO,
         MonitorFromPoint, SetWindowRgn,
     };
     use windows::Win32::System::Registry::{
@@ -182,6 +182,7 @@ pub mod platform {
         InitModal { hwnd: isize, center_x: i32, center_y: i32, logical_w: f32, logical_h: f32, scale: f32 },
         Move { hwnd: isize, x: i32, y: i32 },
         SetRegion { hwnd: isize, left: i32, top: i32, right: i32, bottom: i32, radius: i32 },
+        SetEmptyRegion { hwnd: isize },
         ClearRegion { hwnd: isize, activate: bool },
     }
 
@@ -242,6 +243,14 @@ pub mod platform {
                     unsafe {
                         let diam = (radius * 2).max(2);
                         let hrgn = CreateRoundRectRgn(left, top, right, bottom, diam, diam);
+                        let _ = SetWindowRgn(HWND(hwnd as *mut _), Some(hrgn), true);
+                    }
+                }
+            }
+            WinCmd::SetEmptyRegion { hwnd } => {
+                if hwnd != 0 {
+                    unsafe {
+                        let hrgn = CreateRectRgn(0, 0, 0, 0);
                         let _ = SetWindowRgn(HWND(hwnd as *mut _), Some(hrgn), true);
                     }
                 }
@@ -504,11 +513,16 @@ pub mod platform {
         dragging: bool,
         notch_mode: bool,
         auto_hide: bool,
+        auto_hide_invisible: bool,
         orb_cx_logical: f32,
         orb_cy_logical: f32,
         pill_h_logical: f32,
         scale: f32,
     ) {
+        if !dragging && auto_hide && auto_hide_invisible && dock != DockMode::Float {
+            let _ = worker().send(WinCmd::SetEmptyRegion { hwnd: hwnd_raw });
+            return;
+        }
         let (wl, wt, wr, wb) = window_rect(hwnd_raw);
         let win_w = wr - wl;
         let win_h = wb - wt;
