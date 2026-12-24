@@ -12,6 +12,7 @@ use crate::auth::{self, AuthStatus};
 use crate::config::{self, Config, DockMode};
 use crate::diff_popup::{HoldDiffView, POPUP_H, POPUP_W};
 use crate::git::{self, BranchInfo, CommitInfo, FileItem, FileSection, OpResult, RepoStatus, StashInfo};
+use crate::island_bridge;
 use crate::publish_popup::{PUBLISH_H, PUBLISH_W, PublishRepoView};
 use crate::spring::{IslandRig, MotionPreset};
 use crate::theme::{self, CustomThemeDraft, Palette, ThemeEntry, ThemeSource};
@@ -491,6 +492,7 @@ impl HyperGitView {
         }
         this.spawn_refresh_loop(cx);
         this.trigger_auth_refresh(cx);
+        island_bridge::register(updater::CURRENT_VERSION, &this.palette.accent_hex);
         if this.cfg.auto_check_updates {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_secs(4)).await;
@@ -928,10 +930,20 @@ impl HyperGitView {
             ToastKind::Success | ToastKind::Info => 3.0,
         };
         let duration = Duration::from_secs_f32(secs);
+        let title = title.into();
+        let subtitle = subtitle.into();
+        if matches!(kind, ToastKind::Commit | ToastKind::Push | ToastKind::CleanTree | ToastKind::Error) {
+            let acc = match kind {
+                ToastKind::Error => "#F87171".to_string(),
+                ToastKind::Push | ToastKind::CleanTree => "#34D399".to_string(),
+                _ => self.palette.accent_hex.clone(),
+            };
+            island_bridge::send_notify(&title, &subtitle, &acc);
+        }
         self.toast = Some(Toast {
             kind,
-            title: title.into(),
-            subtitle: subtitle.into(),
+            title,
+            subtitle,
             auth_error,
             started: now,
             duration,
@@ -988,6 +1000,8 @@ impl HyperGitView {
         // Fast active-folder + git-status + live RustyFiles theme sync loop
         cx.spawn(async move |this, cx| {
             let mut last_theme = Instant::now() - Duration::from_secs(10);
+            let mut last_hub_reg = Instant::now();
+            let mut last_hub_sig = String::new();
             loop {
                 let (cfg_snap, prev_root, theme_ver, gen_snap) = match this.update(cx, |v, _| (v.cfg.clone(), v.repo_root.clone(), v.theme_version, v.repo_gen)) {
                     Ok(x) => x,
@@ -1042,6 +1056,27 @@ impl HyperGitView {
                         v.git_status = status;
                         v.rebuild_flat_rows();
                         v.loading_repo = false;
+                        // Keep dcIsland Hub synced (periodic re-register handles dcIsland starting later)
+                        let acc_hex = v.palette.accent_hex.clone();
+                        if last_hub_reg.elapsed() >= Duration::from_secs(8) {
+                            last_hub_reg = Instant::now();
+                            island_bridge::register(updater::CURRENT_VERSION, &acc_hex);
+                            last_hub_sig.clear();
+                        }
+                        let (rname, br, dirty) = if let Some(ref st) = v.git_status {
+                            let rn = Path::new(&v.repo_root)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            (rn, st.branch.clone(), st.total_changes(v.cfg.show_untracked))
+                        } else {
+                            (String::new(), String::new(), 0)
+                        };
+                        let sig = format!("{rname}|{br}|{dirty}|{acc_hex}");
+                        if sig != last_hub_sig {
+                            last_hub_sig = sig;
+                            island_bridge::send_activity(&rname, &br, dirty, &acc_hex);
+                        }
                         if changed_repo {
                             v.repo_gen = v.repo_gen.wrapping_add(1);
                             v.expanded_commit = None;
@@ -1107,6 +1142,14 @@ impl HyperGitView {
                 v.git_status = st;
                 v.rebuild_flat_rows();
                 v.loading_repo = false;
+                if let Some(ref st) = v.git_status {
+                    let rn = Path::new(&v.repo_root)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let dirty = st.total_changes(v.cfg.show_untracked);
+                    island_bridge::send_activity(&rn, &st.branch, dirty, &v.palette.accent_hex);
+                }
                 cx.notify();
             });
         })

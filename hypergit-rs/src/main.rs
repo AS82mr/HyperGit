@@ -13,6 +13,7 @@ mod auth;
 mod config;
 mod diff_popup;
 mod git;
+mod island_bridge;
 mod publish_popup;
 mod spring;
 mod theme;
@@ -99,6 +100,9 @@ fn main() {
     } else {
         let inst = win::platform::SingleInstance::acquire(&mutex_name);
         if !inst.is_first {
+            if start_expanded {
+                win::platform::signal_existing_show();
+            }
             return;
         }
         inst
@@ -119,6 +123,10 @@ fn main() {
     let hk_tx = cmd_tx.clone();
     win::platform::spawn_hotkey(stop.clone(), move || {
         let _ = hk_tx.unbounded_send(HostCmd::Toggle);
+    });
+    let show_tx = cmd_tx.clone();
+    win::platform::spawn_show_event_listener(stop.clone(), move || {
+        let _ = show_tx.unbounded_send(HostCmd::Expand(true));
     });
 
     gpui_kit::application()

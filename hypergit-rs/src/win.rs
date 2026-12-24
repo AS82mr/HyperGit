@@ -10,7 +10,9 @@ pub mod platform {
     use std::thread;
     use std::time::Duration;
 
-    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT};
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0,
+    };
     use windows::Win32::Graphics::Dwm::{DWMNCRP_DISABLED, DWMWCP_DONOTROUND, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
     use windows::Win32::Graphics::Gdi::{
         ClientToScreen, CreateRectRgn, CreateRoundRectRgn, GetMonitorInfoW, HRGN, MONITOR_DEFAULTTONEAREST, MONITORINFO,
@@ -20,7 +22,9 @@ pub mod platform {
         HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
         RegQueryValueExW, RegSetValueExW,
     };
-    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, SetEvent, WaitForSingleObject,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_LBUTTON,
     };
@@ -44,6 +48,35 @@ pub mod platform {
     const DWMWA_BORDER_COLOR_ID: i32 = 34;
     const DWMWA_COLOR_NONE: u32 = 0xFFFFFFFE;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    pub const SHOW_EVENT_NAME: &str = "Local\\HyperGit_Show_Event";
+
+    pub fn signal_existing_show() {
+        let wide: Vec<u16> = OsStr::new(SHOW_EVENT_NAME).encode_wide().chain(Some(0)).collect();
+        unsafe {
+            if let Ok(h) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(wide.as_ptr())) {
+                let _ = SetEvent(h);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+
+    pub fn spawn_show_event_listener(stop: std::sync::Arc<AtomicBool>, on_show: impl Fn() + Send + 'static) {
+        thread::spawn(move || {
+            let wide: Vec<u16> = OsStr::new(SHOW_EVENT_NAME).encode_wide().chain(Some(0)).collect();
+            unsafe {
+                let Ok(ev) = CreateEventW(None, false, false, PCWSTR(wide.as_ptr())) else {
+                    return;
+                };
+                while !stop.load(Ordering::Relaxed) {
+                    if WaitForSingleObject(ev, 200) == WAIT_OBJECT_0 {
+                        on_show();
+                    }
+                }
+                let _ = CloseHandle(ev);
+            }
+        });
+    }
 
     pub struct SingleInstance {
         _handle: HANDLE,
