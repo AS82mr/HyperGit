@@ -1,16 +1,15 @@
 <div align="center">
 
-<img src="assets/banner.png" alt="HyperGit — 240 Hz Dynamic Island Source Control for RustyFiles" width="100%" />
+<img src="assets/banner.png" alt="HyperGit — Dynamic Island Source Control for RustyFiles" width="100%" />
 
 <br />
 
 [![Release](https://img.shields.io/github/v/release/AS82mr/HyperGit?style=flat-square&color=00B7C3&label=release)](https://github.com/AS82mr/HyperGit/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-windows--x64-1e293b?style=flat-square)](https://github.com/AS82mr/HyperGit/releases)
-[![Engine](https://img.shields.io/badge/UI-rf--gpui%20%C2%B7%20DX11%20%C2%B7%20240Hz-0e7490?style=flat-square)](https://github.com/gelenmedya/rf-gpui)
 [![License](https://img.shields.io/badge/license-MIT-334155?style=flat-square)](LICENSE)
 
-**A standalone, whisper-light Git sidebar companion built on RustyFiles' own DirectX 11 engine.**  
-Stage, diff, commit, push, roll back single files from older commits, and customize every pixel — all at a locked **240 Hz** with closed-form spring physics everywhere.
+**A standalone Git source control sidebar that follows your active folder in RustyFiles.**  
+Review and stage changes, inspect diffs without losing your scroll, commit, push, roll back single files from older commits, publish new repos to GitHub, and organize multiple projects — tucked neatly at the edge of your screen until you need it.
 
 </div>
 
@@ -26,48 +25,61 @@ Stage, diff, commit, push, roll back single files from older commits, and custom
 
 ## Showcases
 
-### Liquid Glass Surface &amp; Universal Spring DNA
-Every segmented control (`SURFACE STYLE`, `MODE`, `Animation Feel`, `ISLAND POSITION`), the top tab bar, toggle switches (with pixel-perfect iOS thumb glide & elastic squish), popovers, accordions, and crystal droplet sliders run on closed-form damped springs at 240 Hz. Switch to **`Liquid`** for translucent optical glass with live **Glass Opacity** and **Refraction Sheen** magnifier sliders.
+### Guided Publish to GitHub &amp; Repo Organizer
+Start a project locally with `git init` and click **`Publish`** right from the top bar, Changes banner, or commit strip — no digging through menus. The centered wizard opens GitHub's new-repo page in one click, auto-detects your stack for starter `.gitignore` / `README.md` / `LICENSE` (never overwrites existing files), flags `.env`, keys, and `>50 MB` files before you push, and links &amp; pushes in one step. Inside the **Repositories** popover, search live, pin favorites with **★ Stars**, filter by **`All` / `★ Starred` / `Work` / `Personal` / `OSS`**, and cycle group tags per repo.
 
 <div align="center">
-  <img src="assets/liquid-glass.png" alt="HyperGit Liquid Glass surface with magnifier sliders" width="520" />
+  <img src="assets/publish-and-organizer.png" alt="Guided Publish to GitHub wizard and Repo Organizer" width="96%" />
 </div>
 
 ### History Accordion, Per-File Revert &amp; Scroll-Locked Hold-to-Preview Diff
-Click any commit to expand its changed files, revert a single file from an older commit (left unstaged so you can review it), or click any commit hash to open it in your browser. **Hold left-click on any `Diff` button** to bloom open a centered diff viewer — the History scrollbar **locks completely** while you roll the scroll wheel anywhere over the panel, and releasing closes the preview instantly.
+Click any commit to expand its changed files inline (no double scrollbars), revert a single file from an older commit (left unstaged for review) or the whole commit, or click any hash to open it in your browser. **Hold left-click on any `Diff` button** to pop open a centered diff viewer — the History scrollbar locks while you scroll inside the preview, and releasing closes it.
 
 <div align="center">
   <img src="assets/history-hold-diff.png" alt="History commit accordion with center-screen hold-to-preview diff" width="96%" />
 </div>
 
-### RustyFiles Theme Sync &amp; Standalone Custom Theme Studio
-One clean **`Sync with RustyFiles`** switch mirrors Dark/Light/System mode, installed theme packs, accent color, and UI font — or run **completely standalone** with 5 built-in themes (`Default`, `Pitch Black`, `Midnight`, `Amber`, `Emerald`), **OLED** mode (dark-locked with Light grayed out), and an inline **Custom Theme Studio** that saves editable `theme.toml` files to `%APPDATA%\hypergit\themes\`.
+### Liquid Glass Surface &amp; Responsive Controls
+Choose between 5 distinct surface styles (**`Liquid`**, `Obsidian`, `Tint`, `Solid`, `OLED`) with live **Glass Opacity** and **Refraction Sheen** sliders, sliding pill controls across tabs and settings, and instant spring transitions throughout.
 
 <div align="center">
-  <img src="assets/themes-studio.png" alt="Appearance, Honest Surface Styles and Custom Theme Studio" width="92%" />
+  <img src="assets/liquid-glass.png" alt="HyperGit Liquid Glass surface with magnifier sliders" width="520" />
 </div>
 
-### 4-Way Drag &amp; Drop, Auto-Hide &amp; Pure Black MacBook Notch
-Grab the pill/orb or header grip handle and drag across single, ultrawide, or multi-monitor setups. Snap flush (`0 px`) to **Top**, **Right**, or **Left** — or drop mid-screen as a **Floating Circle Orb**. Toggle **Pure Black Notch** for a `#000000` borderless island, or enable **Auto-hide edge capsule** (with an optional **`Hide completely (no edge line)`** sub-toggle for zero visible pixels until you touch that monitor's edge or press `Ctrl+Alt+G`).
+### Non-Destructive RustyFiles Sync &amp; 6-Token HSV Theme Studio
+Toggle **`Sync with RustyFiles`** to mirror Dark/Light/System mode, installed theme packs, accent color, and UI font — toggling it back off cleanly restores your previous standalone theme. Or build your own theme from scratch with the **6-token visual HSV color picker** (`Accent`, `Window`, `Card`, `Input`, `Text`, `Border`), quick swatches, 1-click **`Harmonize`**, and a **Live 6-Token Preview** saved as editable `theme.toml` files in `%APPDATA%\hypergit\themes\`.
 
 <div align="center">
-  <img src="assets/notch-and-orb.png" alt="Pure Black MacBook Notch, Floating Circle Orb, and Right Edge Capsule" width="96%" />
+  <img src="assets/themes-studio.png" alt="Yellow and Black Pitch Black theme and 6-token visual HSV Theme Studio" width="92%" />
+</div>
+
+### Invisible Auto-Hide &amp; Built-In Auto-Updater
+Enable **Auto-hide edge capsule** to tuck the docked pill away until your cursor reaches that monitor's edge — or turn on the **`Hide completely (no edge line)`** sub-toggle for zero visible pixels until hovered (or toggled with `Ctrl+Alt+G`). Check for **Stable** or **Beta** updates right in **Settings → Updates**, with SHA-256 verification and atomic restarts that keep all your themes, fonts, and settings intact.
+
+<div align="center">
+  <img src="assets/updates-and-autohide.png" alt="Invisible auto-hide sub-toggle and built-in updater in Settings" width="92%" />
+</div>
+
+### 4-Way Drag &amp; Drop &amp; Pure Black Notch
+Grab the pill/orb or header grip handle and drag across single, ultrawide, or multi-monitor setups. Snap flush to **Top**, **Right**, or **Left** — or drop mid-screen as a **Floating Circle Orb**. Toggle **Pure black notch island** for a borderless `#000000` pill with minimal indicators only.
+
+<div align="center">
+  <img src="assets/notch-and-orb.png" alt="Pure Black Notch, Floating Circle Orb, and Right Edge Capsule" width="96%" />
 </div>
 
 ---
 
 ## Use Cases
 
-| Workflow | How HyperGit Makes It Effortless |
+| Workflow | How HyperGit Helps |
 | :--- | :--- |
-| **Quick ship while coding** | Hover your edge pill (or press `Ctrl+Alt+G`), type a message, hit `Ctrl+Shift+Enter` — commit, push, sparkle halo, back to work. |
-| **Surgical rollback of one file** | Open **History**, click an older commit to expand its accordion, hold **Diff** to inspect &amp; scroll, then hit **Undo** on just that single file without touching the rest of the commit. |
-| **Zero-alt-tab code review** | Click any commit hash or external-link icon to jump straight to that commit on GitHub, GitLab, Bitbucket, Codeberg, Gitea, or Forgejo. |
-| **Ultrawide / multi-monitor focus** | Dock as a sleek **Top Pure Black Notch** or park a minimal **Floating Circle Orb** wherever your eyes sit naturally. |
-| **Multi-account GitHub dev** | Bind a work account to one repo and a personal account to another using encrypted Windows Credential Manager OAuth — zero password prompts. |
-| **Guided Publish to GitHub** | Click **Publish** right in the top strip, Changes tab, or Repositories popover on any local/unlinked folder — 1-click GitHub new-repo link, auto-detected `.gitignore` / `README.md` / `LICENSE` (never overwrites), `.env` &amp; `>50 MB` safety scan, and atomic `Link & Push`. |
-| **Repo Organizer** | Live search, **`All` / `★ Starred` / `Work` / `Personal` / `OSS`** filter chips, star pinning to float favorites, and clickable group tags inside the Repositories popover. |
-| **Standalone (no RustyFiles)** | Runs smoothly on its own with built-in themes (incl. **Yellow + Black Pitch Black**), 5 surface styles (`Liquid`, `Obsidian`, `Tint`, `Solid`, `OLED`), and the **6-token HSV Custom Theme Studio**. |
+| **Quick commit &amp; push** | Hover your edge pill (or press `Ctrl+Alt+G`), write a message, hit `Ctrl+Shift+Enter` — stage, commit, and push without leaving your editor or RustyFiles. |
+| **Publish a new folder to GitHub** | Click **Publish** on any local/unlinked folder — 1-click GitHub new-repo link, auto-detected `.gitignore` / `README.md` / `LICENSE` (never overwrites), `.env` &amp; `>50 MB` safety warnings, and one-click `Link & Push`. |
+| **Surgical rollback of one file** | Open **History**, expand an older commit, hold **Diff** to inspect &amp; scroll, then hit **Undo** on just that file without touching the rest of the commit. |
+| **Organize many repositories** | Search live across repos, pin favorites with **★ Stars**, filter by **`Work` / `Personal` / `OSS`**, and switch tabs seamlessly with instant state sync. |
+| **Multi-account GitHub sign-in** | Sign in once via encrypted Windows Credential Manager OAuth and bind different GitHub accounts per repository — no password re-prompts. |
+| **Zero-alt-tab code review** | Click any commit hash or external-link icon to open that commit on GitHub, GitLab, Bitbucket, Codeberg, Gitea, or Forgejo. |
+| **Stay out of the way** | Dock flush on Right, Left, or Top, float as a mini orb on ultrawide displays, or enable **completely invisible auto-hide**. |
 
 ---
 
@@ -75,12 +87,15 @@ Grab the pill/orb or header grip handle and drag across single, ultrawide, or mu
 
 1. Download **`hypergit-1.0.3-x64.zip`** (or `hypergit.exe`) from [Releases](https://github.com/AS82mr/HyperGit/releases/latest).
 2. Optional: verify the SHA-256 hash against `SHA256SUMS.txt`.
-3. Launch `hypergit.exe` (single-instance, ~36 MB RAM, zero console window). Future updates install right from **Settings → Updates** (with optional auto-update & beta channel) without losing any settings, themes, or fonts.
+3. Launch `hypergit.exe` (single-instance, zero console window). Future updates install directly from **Settings → Updates** (with optional auto-update &amp; beta channel) without losing your settings, themes, or fonts.
 4. Optional CLI flags:
    ```powershell
    hypergit.exe --path "C:\path\to\repo" --show
    hypergit.exe --accounts
    hypergit.exe --hidden
+   hypergit.exe --config "C:\path\to\custom-config.json"
+   hypergit.exe --version
+   hypergit.exe --uninstall
    ```
 
 ## Shortcuts &amp; Controls
@@ -90,7 +105,7 @@ Grab the pill/orb or header grip handle and drag across single, ultrawide, or mu
 | Expand docked island | Hover edge pill (`Right` / `Left` / `Top`) or click |
 | Expand floating orb | Click circle (hover glows) |
 | Move / snap anywhere | Drag collapsed pill/orb or header grip handle |
-| Hold-to-preview diff | Hold LMB on **Diff** eye button + scroll wheel (panel scroll auto-locks!); release to close |
+| Hold-to-preview diff | Hold LMB on **Diff** eye button + scroll wheel (panel scroll locks); release to close |
 | Open commit on web | Click commit hash badge or external-link icon |
 | Toggle from anywhere | `Ctrl + Alt + G` |
 | Close popover / diff / collapse | `Esc` |
@@ -110,7 +125,7 @@ Output binary: `hypergit-rs/target/release/hypergit.exe` (or run `hypergit-rs/bu
 
 ## RustyFiles Add-on Integration
 
-See [`addon-manifest.json`](addon-manifest.json) for proposed `addons.json` metadata (`--path {folder} --show`, `git_repo` context, and `%APPDATA%\rustyfiles\settings.toml` theme sync).
+See [`addon-manifest.json`](addon-manifest.json) for `addons.json` metadata (`--path {folder} --show`, `--uninstall`, icon, `git_repo` context, and `%APPDATA%\rustyfiles\settings.toml` theme sync).
 
 ## License
 
