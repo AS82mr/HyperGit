@@ -4,7 +4,8 @@
 
 <br />
 
-[![Release](https://img.shields.io/github/v/release/AS82mr/HyperGit?style=flat-square&color=00B7C3&label=release)](https://github.com/AS82mr/HyperGit/releases/latest)
+[![Stable Release](https://img.shields.io/github/v/release/AS82mr/HyperGit?style=flat-square&color=00B7C3&label=stable)](https://github.com/AS82mr/HyperGit/releases/latest)
+[![Beta Pre-Release](https://img.shields.io/github/v/release/AS82mr/HyperGit?include_prereleases&style=flat-square&color=FACC15&label=beta)](https://github.com/AS82mr/HyperGit/releases)
 [![Platform](https://img.shields.io/badge/platform-windows--x64-1e293b?style=flat-square)](https://github.com/AS82mr/HyperGit/releases)
 [![Engine](https://img.shields.io/badge/UI-rf--gpui%20%C2%B7%20DX11%20%C2%B7%20240Hz-0e7490?style=flat-square)](https://github.com/gelenmedya/rf-gpui)
 [![License](https://img.shields.io/badge/license-MIT-334155?style=flat-square)](LICENSE)
