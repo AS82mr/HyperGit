@@ -17,6 +17,7 @@ mod publish_popup;
 mod spring;
 mod theme;
 mod tracker;
+mod updater;
 mod view;
 mod win;
 
@@ -48,6 +49,24 @@ fn main() {
     }));
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("hypergit {}", updater::CURRENT_VERSION);
+        return;
+    }
+    if args.iter().any(|a| a == "--uninstall") {
+        let _ = win::platform::set_autostart(false);
+        return;
+    }
+    let config_override = args
+        .windows(2)
+        .find(|w| w[0] == "--config")
+        .map(|w| w[1].clone());
+    if let Some(ref cfg_p) = config_override {
+        config::set_override_path(std::path::PathBuf::from(cfg_p));
+    }
+    updater::cleanup_old_binary();
+
+    let wait_pid = args.iter().any(|a| a == "--wait-pid");
     let start_expanded = args.iter().any(|a| a == "--show" || a == "--accounts");
     let start_accounts = args.iter().any(|a| a == "--accounts");
     let initial_path = args
@@ -56,7 +75,26 @@ fn main() {
         .map(|w| w[1].clone())
         .unwrap_or_default();
 
-    let _instance = win::platform::SingleInstance::acquire("Local\\HyperGit_Native_GPUI");
+    let mutex_name = if let Some(ref cfg_p) = config_override {
+        let h = updater::sha256_bytes(cfg_p.as_bytes());
+        format!("Local\\HyperGit_Cfg_{}", &h[..12])
+    } else {
+        "Local\\HyperGit_Native_GPUI".to_string()
+    };
+
+    let _instance = if wait_pid {
+        let mut inst = win::platform::SingleInstance::acquire(&mutex_name);
+        for _ in 0..60 {
+            if inst.is_first {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            inst = win::platform::SingleInstance::acquire(&mutex_name);
+        }
+        inst
+    } else {
+        win::platform::SingleInstance::acquire(&mutex_name)
+    };
     if !_instance.is_first {
         return;
     }

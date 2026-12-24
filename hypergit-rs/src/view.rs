@@ -16,6 +16,7 @@ use crate::publish_popup::{PUBLISH_H, PUBLISH_W, PublishRepoView};
 use crate::spring::{IslandRig, MotionPreset};
 use crate::theme::{self, CustomThemeDraft, Palette, ThemeEntry, ThemeSource};
 use crate::tracker::{RecentRepo, RustyFilesTracker};
+use crate::updater::{self, CheckResult, UpdateInfo};
 use crate::win::platform;
 
 actions!(hypergit, [CloseOverlay, QuickCommit, QuickCommitPush]);
@@ -324,6 +325,11 @@ pub struct HyperGitView {
     hold_popup: Option<WindowHandle<HoldDiffView>>,
     publish_popup: Option<WindowHandle<PublishRepoView>>,
 
+    update_checking: bool,
+    update_installing: bool,
+    update_available: Option<UpdateInfo>,
+    update_status_text: String,
+
     repo_search_input: Entity<InputState>,
     repo_filter: String,
     commit_input: Entity<InputState>,
@@ -450,6 +456,10 @@ impl HyperGitView {
             hold_preview_gen: 0,
             hold_popup: None,
             publish_popup: None,
+            update_checking: false,
+            update_installing: false,
+            update_available: None,
+            update_status_text: format!("Up to date · v{}", updater::CURRENT_VERSION),
             repo_search_input,
             repo_filter: "all".into(),
             commit_input,
@@ -481,6 +491,17 @@ impl HyperGitView {
         }
         this.spawn_refresh_loop(cx);
         this.trigger_auth_refresh(cx);
+        if this.cfg.auto_check_updates {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(4)).await;
+                let _ = this.update(cx, |v, cx| {
+                    if v.cfg.auto_check_updates {
+                        v.trigger_update_check(true, cx);
+                    }
+                });
+            })
+            .detach();
+        }
         this
     }
 
@@ -1151,6 +1172,103 @@ impl HyperGitView {
                 v.auth = st;
                 v.pending_seed_identity = true;
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_update_check(&mut self, silent_if_current: bool, cx: &mut Context<Self>) {
+        if self.update_checking || self.update_installing {
+            return;
+        }
+        self.update_checking = true;
+        self.update_status_text = "Checking GitHub Releases…".into();
+        let include_beta = self.cfg.beta_updates;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { updater::check_for_updates(include_beta) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.update_checking = false;
+                match res {
+                    CheckResult::Available(info) => {
+                        let ver = info.version.clone();
+                        let tag_lbl = if info.prerelease { format!("v{ver} (Beta)") } else { format!("v{ver}") };
+                        v.update_available = Some(info);
+                        v.update_status_text = format!("Update available: {tag_lbl}");
+                        if v.cfg.auto_install_updates && silent_if_current {
+                            v.trigger_update_install(cx);
+                        } else {
+                            v.notify_toast(
+                                ToastKind::Info,
+                                format!("Update {tag_lbl} available"),
+                                "Open Settings → Updates to install cleanly.",
+                                false,
+                                cx,
+                            );
+                        }
+                    }
+                    CheckResult::UpToDate { current } => {
+                        v.update_available = None;
+                        v.update_status_text = format!("Up to date · v{current}");
+                        if !silent_if_current {
+                            v.notify_toast(
+                                ToastKind::Success,
+                                format!("HyperGit v{current} is up to date"),
+                                if include_beta { "Channel: Stable + Beta" } else { "Channel: Stable" },
+                                false,
+                                cx,
+                            );
+                        }
+                    }
+                    CheckResult::Error(e) => {
+                        v.update_status_text = "Could not check for updates".into();
+                        if !silent_if_current {
+                            v.notify_toast(ToastKind::Error, "Update check failed", e, false, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_update_install(&mut self, cx: &mut Context<Self>) {
+        if self.update_installing {
+            return;
+        }
+        let Some(info) = self.update_available.clone() else {
+            return;
+        };
+        let ver = info.version.clone();
+        self.update_installing = true;
+        self.update_status_text = format!("Downloading & verifying v{ver}…");
+        self.notify_toast(
+            ToastKind::Info,
+            format!("Installing v{ver}…"),
+            "Verifying SHA-256 and keeping all your settings.",
+            false,
+            cx,
+        );
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { updater::download_and_install(&info) })
+                .await;
+            let _ = this.update(cx, |v, cx| match res {
+                Ok(_) => {
+                    cx.quit();
+                }
+                Err(e) => {
+                    v.update_installing = false;
+                    v.update_status_text = format!("Update failed: {e}");
+                    v.notify_toast(ToastKind::Error, "Update failed", e, false, cx);
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -3079,6 +3197,9 @@ impl HyperGitView {
         let t_untr = self.rig.sample_toggle("set-untr", self.cfg.show_untracked, preset, now);
         let t_conf = self.rig.sample_toggle("set-conf", self.cfg.confirm_discard, preset, now);
         let t_up = self.rig.sample_toggle("set-up", self.cfg.default_push_set_upstream, preset, now);
+        let t_upd_check = self.rig.sample_toggle("set-upd-check", self.cfg.auto_check_updates, preset, now);
+        let t_upd_auto = self.rig.sample_toggle("set-upd-auto", self.cfg.auto_install_updates, preset, now);
+        let t_upd_beta = self.rig.sample_toggle("set-upd-beta", self.cfg.beta_updates, preset, now);
 
         let p = self.palette.clone();
         // Exact inner track width inside 414px panel -> 12px pane pad -> 11px card pad -> 1px border = 366px
@@ -3142,6 +3263,7 @@ impl HyperGitView {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.cfg.sync_rustyfiles_theme = false;
                                     this.cfg.rustyfiles_theme_pick = th_id.clone();
+                                    this.cfg.pre_sync_theme_pick = th_id.clone();
                                     config::save(&this.cfg);
                                     this.reload_theme_now(Some(window), cx);
                                 }))
@@ -3267,10 +3389,19 @@ impl HyperGitView {
                                 self.cfg.sync_rustyfiles_theme,
                                 t_rf_theme,
                                 cx.listener(|this, _, window, cx| {
-                                    this.cfg.sync_rustyfiles_theme = !this.cfg.sync_rustyfiles_theme;
                                     if !this.cfg.sync_rustyfiles_theme {
-                                        this.cfg.theme_override = if this.palette.dark { "dark".into() } else { "light".into() };
-                                        this.cfg.rustyfiles_theme_pick = this.palette.active_theme_id.clone();
+                                        // Snapshot standalone theme & mode BEFORE turning Sync ON so toggling back restores cleanly!
+                                        this.cfg.pre_sync_theme_pick = this.cfg.rustyfiles_theme_pick.clone();
+                                        this.cfg.pre_sync_theme_override = this.cfg.theme_override.clone();
+                                        this.cfg.sync_rustyfiles_theme = true;
+                                    } else {
+                                        this.cfg.sync_rustyfiles_theme = false;
+                                        if !this.cfg.pre_sync_theme_pick.is_empty() {
+                                            this.cfg.rustyfiles_theme_pick = this.cfg.pre_sync_theme_pick.clone();
+                                        }
+                                        if !this.cfg.pre_sync_theme_override.is_empty() {
+                                            this.cfg.theme_override = this.cfg.pre_sync_theme_override.clone();
+                                        }
                                     }
                                     config::save(&this.cfg);
                                     let mi = if this.palette.is_oled || this.cfg.theme_override != "light" { 0 } else { 1 };
@@ -3504,6 +3635,7 @@ impl HyperGitView {
                                                                 return;
                                                             }
                                                             this.cfg.theme_override = val.into();
+                                                            this.cfg.pre_sync_theme_override = val.into();
                                                             config::save(&this.cfg);
                                                             this.rig.set_mode_idx(ix, this.motion_preset());
                                                             this.reload_theme_now(Some(window), cx);
@@ -3824,7 +3956,8 @@ impl HyperGitView {
                                                                     match theme::save_custom_theme_full(&nm, &this.theme_draft) {
                                                                         Ok(id) => {
                                                                             this.cfg.sync_rustyfiles_theme = false;
-                                                                            this.cfg.rustyfiles_theme_pick = id;
+                                                                            this.cfg.rustyfiles_theme_pick = id.clone();
+                                                                            this.cfg.pre_sync_theme_pick = id;
                                                                             config::save(&this.cfg);
                                                                             this.theme_creator_open = false;
                                                                             this.theme_name_input.update(cx, |inp, cx| inp.set_value("", window, cx));
@@ -4092,6 +4225,165 @@ impl HyperGitView {
                                     .child(div().text_size(px(10.0)).text_color(p.text_muted).child("Tip: drag the pill/circle or header grip anywhere to snap or float.")),
                             )
                     })
+                    // ---- UPDATES CARD ----
+                    .child({
+                        let upd_avail = self.update_available.clone();
+                        let checking = self.update_checking;
+                        let installing = self.update_installing;
+                        let status_txt = self.update_status_text.clone();
+                        div()
+                            .p(px(11.0))
+                            .rounded(px(14.0))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(if upd_avail.is_some() { p.accent_border } else { p.border })
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(vec_icon(IconName::RefreshCw, 13.5, p.accent))
+                                            .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Updates"))
+                                            .child(
+                                                div()
+                                                    .px(px(5.5))
+                                                    .py(px(1.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(p.accent_soft)
+                                                    .text_color(p.accent)
+                                                    .text_size(px(9.4))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .child(format!("v{}", updater::CURRENT_VERSION)),
+                                            ),
+                                    )
+                                    .child(self.chip_btn(
+                                        "btn-check-updates",
+                                        Some(IconName::RefreshCw),
+                                        if checking { "Checking…" } else { "Check Now" },
+                                        true,
+                                        false,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.trigger_update_check(false, cx);
+                                        }),
+                                    )),
+                            )
+                            .child(div().text_size(px(10.3)).text_color(p.text_muted).child(status_txt))
+                            .when_some(upd_avail, |card, info| {
+                                let notes_url = info.notes_url.clone();
+                                let ver_lbl = info.version.clone();
+                                let is_pre = info.prerelease;
+                                card.child(
+                                    div()
+                                        .p(px(8.5))
+                                        .rounded(px(10.0))
+                                        .bg(p.accent_soft)
+                                        .border_1()
+                                        .border_color(p.accent_border)
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(p.text)
+                                                        .child(format!("v{ver_lbl} ready")),
+                                                )
+                                                .when(is_pre, |b| {
+                                                    b.child(
+                                                        div()
+                                                            .px(px(4.5))
+                                                            .py(px(0.5))
+                                                            .rounded(px(4.0))
+                                                            .bg(p.warn_bg)
+                                                            .text_color(p.warn)
+                                                            .text_size(px(8.8))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .child("BETA"),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .child(self.chip_btn(
+                                                    "btn-upd-notes",
+                                                    Some(IconName::ExternalLink),
+                                                    "Notes",
+                                                    false,
+                                                    false,
+                                                    move |_, _, _| {
+                                                        platform::open_url(&notes_url);
+                                                    },
+                                                ))
+                                                .child(self.primary_btn(
+                                                    "btn-upd-install",
+                                                    Some(IconName::CloudUpload),
+                                                    if installing { "Updating…" } else { "Install & Restart" },
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.trigger_update_install(cx);
+                                                    }),
+                                                )),
+                                        ),
+                                )
+                            })
+                            .child(self.setting_toggle(
+                                "set-upd-check",
+                                "Check for updates automatically",
+                                Some("Check GitHub Releases on launch"),
+                                self.cfg.auto_check_updates,
+                                t_upd_check,
+                                cx.listener(|this, _, _, cx| {
+                                    this.cfg.auto_check_updates = !this.cfg.auto_check_updates;
+                                    config::save(&this.cfg);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(self.setting_toggle(
+                                "set-upd-auto",
+                                "Auto-install updates",
+                                Some("Verify SHA-256 & restart without losing settings"),
+                                self.cfg.auto_install_updates,
+                                t_upd_auto,
+                                cx.listener(|this, _, _, cx| {
+                                    this.cfg.auto_install_updates = !this.cfg.auto_install_updates;
+                                    config::save(&this.cfg);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(self.setting_toggle(
+                                "set-upd-beta",
+                                "Include beta releases",
+                                Some("Receive pre-release builds early"),
+                                self.cfg.beta_updates,
+                                t_upd_beta,
+                                cx.listener(|this, _, _, cx| {
+                                    this.cfg.beta_updates = !this.cfg.beta_updates;
+                                    config::save(&this.cfg);
+                                    if this.cfg.auto_check_updates {
+                                        this.trigger_update_check(false, cx);
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                    })
                     // ---- FOOTER / QUIT ----
                     .child(
                         div()
@@ -4109,7 +4401,7 @@ impl HyperGitView {
                                     .items_center()
                                     .justify_between()
                                     .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("HyperGit Native GPUI"))
-                                    .child(div().text_size(px(10.5)).text_color(p.text_muted).child("v1.0.1 · DX11 · 240Hz")),
+                                    .child(div().text_size(px(10.5)).text_color(p.text_muted).child(format!("v{} · DX11 · 240Hz", updater::CURRENT_VERSION))),
                             )
                             .child(div().text_size(px(10.8)).text_color(p.text_dim).child("Toggle anytime with Ctrl+Alt+G. Rendered natively on rf-gpui DirectX 11."))
                             .child(
@@ -4508,6 +4800,9 @@ impl HyperGitView {
                                     })
                                     .when(tb == Tab::Accounts && auth_warn, |el| {
                                         el.child(div().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(p.warn))
+                                    })
+                                    .when(tb == Tab::Settings && self.update_available.is_some(), |el| {
+                                        el.child(div().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(p.accent))
                                     })
                             })),
                     ),

@@ -1,8 +1,19 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
+
+static CONFIG_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_override_path(p: PathBuf) {
+    let _ = CONFIG_OVERRIDE.set(p);
+}
+
+fn default_true() -> bool {
+    true
+}
 
 fn default_saved_groups() -> Vec<String> {
     vec!["Work".into(), "Personal".into(), "OSS".into()]
@@ -67,6 +78,12 @@ pub struct Config {
     pub default_push_set_upstream: bool,
     pub show_untracked: bool,
     pub confirm_discard: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    pub auto_install_updates: bool,
+    pub beta_updates: bool,
+    pub pre_sync_theme_pick: String,
+    pub pre_sync_theme_override: String,
     pub recent_repos: Vec<String>,
     pub pinned_repos: Vec<String>,
     pub repo_groups: HashMap<String, String>,
@@ -105,6 +122,11 @@ impl Default for Config {
             default_push_set_upstream: true,
             show_untracked: true,
             confirm_discard: true,
+            auto_check_updates: true,
+            auto_install_updates: false,
+            beta_updates: false,
+            pre_sync_theme_pick: String::new(),
+            pre_sync_theme_override: String::new(),
             recent_repos: Vec::new(),
             pinned_repos: Vec::new(),
             repo_groups: HashMap::new(),
@@ -181,39 +203,49 @@ impl Config {
 }
 
 pub fn config_path() -> PathBuf {
+    if let Some(p) = CONFIG_OVERRIDE.get() {
+        return p.clone();
+    }
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("hypergit")
         .join("config.json")
 }
 
+fn sanitize_loaded(mut cfg: Config) -> Config {
+    if cfg.hover_dwell_ms >= 60 {
+        cfg.hover_dwell_ms = 25;
+    }
+    // Migrate legacy v0.3–v0.7 surface & theme names to HyperGit's standalone schema
+    cfg.glass_style = match cfg.glass_style.trim().to_ascii_lowercase().as_str() {
+        "auto" | "mica" | "micaalt" => "obsidian".into(),
+        "liquid" | "frosted" | "acrylic" => "liquid".into(),
+        "hyperglass" | "glass" | "tint" | "tinted" => "tinted".into(),
+        "oledblack" => "oled".into(),
+        "obsidian" | "solid" | "oled" => cfg.glass_style.trim().to_ascii_lowercase(),
+        _ => "obsidian".into(),
+    };
+    cfg.glass_opacity = cfg.glass_opacity.clamp(0.52, 0.96);
+    cfg.glass_sheen = cfg.glass_sheen.clamp(0.0, 1.0);
+    if cfg.theme_override == "auto" {
+        cfg.theme_override = "dark".into();
+    }
+    if matches!(cfg.rustyfiles_theme_pick.as_str(), "auto" | "none" | "") {
+        cfg.rustyfiles_theme_pick = "builtin:default".into();
+    } else if !cfg.rustyfiles_theme_pick.contains(':') {
+        cfg.rustyfiles_theme_pick = format!("rf:{}", cfg.rustyfiles_theme_pick);
+    }
+    cfg
+}
+
 pub fn load() -> Config {
     let p = config_path();
-    if let Ok(raw) = fs::read_to_string(&p) {
-        if let Ok(mut cfg) = serde_json::from_str::<Config>(&raw) {
-            if cfg.hover_dwell_ms >= 60 {
-                cfg.hover_dwell_ms = 25;
+    let bak = p.with_extension("json.bak");
+    for candidate in [&p, &bak] {
+        if let Ok(raw) = fs::read_to_string(candidate) {
+            if let Ok(cfg) = serde_json::from_str::<Config>(&raw) {
+                return sanitize_loaded(cfg);
             }
-            // Migrate legacy v0.3–v0.7 surface & theme names to HyperGit's standalone schema
-            cfg.glass_style = match cfg.glass_style.trim().to_ascii_lowercase().as_str() {
-                "auto" | "mica" | "micaalt" => "obsidian".into(),
-                "liquid" | "frosted" | "acrylic" => "liquid".into(),
-                "hyperglass" | "glass" | "tint" | "tinted" => "tinted".into(),
-                "oledblack" => "oled".into(),
-                "obsidian" | "solid" | "oled" => cfg.glass_style.trim().to_ascii_lowercase(),
-                _ => "obsidian".into(),
-            };
-            cfg.glass_opacity = cfg.glass_opacity.clamp(0.52, 0.96);
-            cfg.glass_sheen = cfg.glass_sheen.clamp(0.0, 1.0);
-            if cfg.theme_override == "auto" {
-                cfg.theme_override = "dark".into();
-            }
-            if matches!(cfg.rustyfiles_theme_pick.as_str(), "auto" | "none" | "") {
-                cfg.rustyfiles_theme_pick = "builtin:default".into();
-            } else if !cfg.rustyfiles_theme_pick.contains(':') {
-                cfg.rustyfiles_theme_pick = format!("rf:{}", cfg.rustyfiles_theme_pick);
-            }
-            return cfg;
         }
     }
     Config::default()
@@ -226,7 +258,11 @@ pub fn save(cfg: &Config) {
     }
     if let Ok(json) = serde_json::to_string_pretty(cfg) {
         let tmp = p.with_extension("json.tmp");
+        let bak = p.with_extension("json.bak");
         if fs::write(&tmp, json).is_ok() {
+            if p.is_file() {
+                let _ = fs::copy(&p, &bak);
+            }
             let _ = fs::rename(&tmp, &p);
         }
     }
