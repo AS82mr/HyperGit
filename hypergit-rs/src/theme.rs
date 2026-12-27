@@ -4,6 +4,38 @@ use std::path::PathBuf;
 use gpui_kit::{Hsla, rgb, rgba};
 
 use crate::config::Config;
+use crate::look::{self, LookFile, LookGlass};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowMaterial {
+    Glass,
+    Mica,
+    MicaAlt,
+    Acrylic,
+    Solid,
+}
+
+impl WindowMaterial {
+    pub fn from_look_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "glass" => Self::Glass,
+            "acrylic" => Self::Acrylic,
+            "mica_alt" | "mica-alt" | "micaalt" => Self::MicaAlt,
+            "mica" => Self::Mica,
+            _ => Self::Solid,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Glass => "HyperGlass",
+            Self::Mica => "Mica",
+            Self::MicaAlt => "Mica Alt",
+            Self::Acrylic => "Acrylic",
+            Self::Solid => "Solid",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeSource {
@@ -71,6 +103,17 @@ pub struct Palette {
     pub is_tinted: bool,
     pub is_oled: bool,
     pub font_family: Option<String>,
+    pub material: WindowMaterial,
+    pub glass_params: Option<LookGlass>,
+    pub text_scale: f32,
+    pub look_active: bool,
+    pub language: String,
+}
+
+impl Palette {
+    pub fn fs(&self, base: f32) -> gpui_kit::Pixels {
+        gpui_kit::px((base * self.text_scale * 2.0).round() * 0.5)
+    }
 }
 
 fn rustyfiles_dir() -> PathBuf {
@@ -655,13 +698,366 @@ fn resolve_theme_tokens(id: &str, dark: bool) -> (String, CustomThemeTokens) {
     ("Default".to_string(), CustomThemeTokens::default())
 }
 
+fn parse_opt_hsla(raw: &str) -> Option<Hsla> {
+    let (rgb24, a) = parse_hex_rgba(raw)?;
+    Some(with_alpha(rgb24, a))
+}
+
+fn palette_from_look(cfg: &Config, lf: &LookFile) -> Palette {
+    let is_black = lf.theme.eq_ignore_ascii_case("black");
+    let dark = if is_black {
+        true
+    } else {
+        !lf.theme.eq_ignore_ascii_case("light")
+    };
+    let material = if is_black {
+        WindowMaterial::Solid
+    } else {
+        WindowMaterial::from_look_str(&lf.material)
+    };
+    let glass_params = if material == WindowMaterial::Glass {
+        Some(lf.glass.unwrap_or_default())
+    } else {
+        None
+    };
+    let is_glass_like = matches!(material, WindowMaterial::Glass | WindowMaterial::Acrylic);
+    let is_liquid = material == WindowMaterial::Glass;
+    let is_oled = is_black;
+
+    let text_scale = if lf.text_percent > 0 {
+        (lf.text_percent as f32 / 100.0).clamp(0.85, 1.30)
+    } else {
+        1.0
+    };
+    let language = if !lf.language.trim().is_empty() {
+        lf.language.trim().to_string()
+    } else {
+        look::cli_look().lang.unwrap_or_else(|| "en".into())
+    };
+    let rf_font = lf.font.trim().to_string();
+    let font_family = if cfg.sync_rustyfiles_font && !rf_font.is_empty() {
+        Some(rf_font.clone())
+    } else {
+        None
+    };
+
+    let c = &lf.colors;
+    let (acc_u, _) = parse_hex_rgba(&c.accent)
+        .or_else(|| parse_hex_rgba(&lf.accent))
+        .unwrap_or((0x00B7C3, 0xFF));
+    let accent_hex = format!("#{acc_u:06X}");
+    let accent: Hsla = rgb(acc_u).into();
+    let accent_fg = parse_opt_hsla(&c.accent_text).unwrap_or_else(|| {
+        if luminance(acc_u) > 138.0 {
+            rgb(0x061418).into()
+        } else {
+            rgb(0xFFFFFF).into()
+        }
+    });
+
+    let (win_rgb, win_a) = parse_hex_rgba(&c.window).unwrap_or((
+        if is_black {
+            0x000000
+        } else if dark {
+            0x202020
+        } else {
+            0xF3F3F3
+        },
+        0xFF,
+    ));
+
+    let base_hex = if is_black {
+        0x000000
+    } else if material == WindowMaterial::MicaAlt && luminance(win_rgb) > 20.0 && luminance(win_rgb) < 245.0 {
+        blend_rgb(win_rgb, acc_u, if dark { 0.08 } else { 0.05 })
+    } else {
+        win_rgb
+    };
+
+    let panel_alpha: u8 = if is_black {
+        0xFF
+    } else {
+        match material {
+            WindowMaterial::Glass => {
+                let surf = glass_params.map(|g| g.surface.min(100)).unwrap_or(50) as f32 / 100.0;
+                let a_f = if win_a < 0xFF {
+                    ((win_a as f32 / 255.0) * (0.45 + 1.10 * surf)).clamp(0.12, 0.78)
+                } else {
+                    0.14 + 0.54 * surf
+                };
+                (a_f * 255.0).round() as u8
+            }
+            WindowMaterial::Acrylic => {
+                let a_f = if win_a < 0xFF {
+                    (win_a as f32 / 255.0).clamp(0.56, 0.84)
+                } else {
+                    0.76
+                };
+                (a_f * 255.0).round() as u8
+            }
+            WindowMaterial::Mica | WindowMaterial::MicaAlt => {
+                if win_a < 0xFF {
+                    win_a.max(0xEA)
+                } else {
+                    0xF4
+                }
+            }
+            WindowMaterial::Solid => 0xFF,
+        }
+    };
+
+    let card_alpha_min: u8 = match material {
+        WindowMaterial::Glass => 0x62,
+        WindowMaterial::Acrylic => 0x88,
+        WindowMaterial::Mica | WindowMaterial::MicaAlt => 0xD2,
+        WindowMaterial::Solid => 0xF2,
+    };
+
+    let (card_rgb, card_a) = parse_hex_rgba(&c.card).unwrap_or((
+        if is_black {
+            0x0B0D10
+        } else if dark {
+            blend_rgb(base_hex, 0xFFFFFF, 0.06)
+        } else {
+            0xFFFFFF
+        },
+        0xFF,
+    ));
+    let (content_rgb, content_a) = parse_hex_rgba(&c.content).unwrap_or((
+        if is_black {
+            0x07080A
+        } else if dark {
+            0x141414
+        } else {
+            0xF8FAFC
+        },
+        if is_glass_like { 0x73 } else { 0xE6 },
+    ));
+
+    let border = parse_opt_hsla(&c.border).unwrap_or_else(|| {
+        if dark {
+            rgba(0xFFFFFF18).into()
+        } else {
+            rgba(0x0F172A1A).into()
+        }
+    });
+    let border_strong = parse_opt_hsla(&c.divider)
+        .map(|mut h| {
+            h.a = (h.a + 0.16).clamp(0.18, 0.55);
+            h
+        })
+        .unwrap_or_else(|| {
+            if dark {
+                rgba(0xFFFFFF32).into()
+            } else {
+                rgba(0x0F172A30).into()
+            }
+        });
+
+    let surface_hover = parse_opt_hsla(&c.hover).unwrap_or_else(|| {
+        if dark {
+            rgba(0xFFFFFF14).into()
+        } else {
+            rgba(0x0F172A10).into()
+        }
+    });
+    let surface_active = parse_opt_hsla(&c.pressed).unwrap_or_else(|| {
+        if dark {
+            rgba(0xFFFFFF22).into()
+        } else {
+            rgba(0x0F172A1E).into()
+        }
+    });
+    let accent_soft = with_alpha(acc_u, if dark { 0x2E } else { 0x22 });
+    let accent_hover = with_alpha(acc_u, if dark { 0x44 } else { 0x34 });
+    let accent_border = with_alpha(acc_u, if dark { 0x8C } else { 0x7C });
+    let accent_glow = with_alpha(acc_u, if dark { 0x1E } else { 0x14 });
+
+    let text = parse_opt_hsla(&c.text).unwrap_or_else(|| {
+        if dark {
+            rgb(0xF1F5FA).into()
+        } else {
+            rgb(0x0F172A).into()
+        }
+    });
+    let text_dim = parse_opt_hsla(&c.text_secondary).unwrap_or_else(|| {
+        if dark {
+            rgba(0xFFFFFFB3).into()
+        } else {
+            rgba(0x0F172AB8).into()
+        }
+    });
+    let text_muted = parse_opt_hsla(&c.text_tertiary).unwrap_or_else(|| {
+        if dark {
+            rgba(0xFFFFFF75).into()
+        } else {
+            rgba(0x0F172A7A).into()
+        }
+    });
+    let danger_u = parse_hex_rgba(&c.danger)
+        .map(|(x, _)| x)
+        .unwrap_or(if dark { 0xFF99A4 } else { 0xDC2626 });
+
+    let mode_label = if is_black {
+        "Black"
+    } else if dark {
+        "Dark"
+    } else {
+        "Light"
+    };
+    let active_surface_label = material.label().to_string();
+    let active_theme_label = format!("rustyfiles · {mode_label} · {active_surface_label}");
+
+    let surf_color = if is_black {
+        rgba(0xFFFFFF0B).into()
+    } else if is_glass_like {
+        with_alpha(card_rgb, card_a.min(card_alpha_min))
+    } else {
+        with_alpha(card_rgb, card_a.max(0xCC))
+    };
+    let input_bg = if is_black {
+        rgba(0xFFFFFF08).into()
+    } else if is_glass_like {
+        with_alpha(content_rgb, content_a.clamp(0x38, 0x8A))
+    } else {
+        with_alpha(content_rgb, content_a.max(0xD4))
+    };
+
+    let liquid_lens_bg = if is_liquid {
+        with_alpha(if dark { 0xFFFFFF } else { 0xFFFFFF }, if dark { 0x26 } else { 0xB8 })
+    } else {
+        with_alpha(acc_u, if dark { 0x2C } else { 0x22 })
+    };
+    let liquid_lens_rim = if is_liquid {
+        with_alpha(0xFFFFFF, if dark { 0x7A } else { 0xF0 })
+    } else {
+        accent_border
+    };
+    let liquid_lens_caustic = if is_liquid {
+        with_alpha(blend_rgb(0x7DE8FF, acc_u, 0.45), 0x62)
+    } else {
+        Hsla::from(rgba(0))
+    };
+
+    let pop_alpha = if is_black {
+        0xFF
+    } else if is_glass_like {
+        0xE4
+    } else {
+        0xFA
+    };
+
+    Palette {
+        dark,
+        accent,
+        accent_soft,
+        accent_hover,
+        accent_border,
+        accent_glow,
+        accent_fg,
+        panel_bg: with_alpha(base_hex, panel_alpha),
+        panel_header_tint: if is_black || material == WindowMaterial::Solid {
+            Hsla::from(rgba(0))
+        } else {
+            with_alpha(acc_u, if dark { 0x10 } else { 0x0C })
+        },
+        specular_rim: if is_black {
+            rgba(0xFFFFFF16).into()
+        } else if material == WindowMaterial::Solid {
+            Hsla::from(rgba(0))
+        } else if is_liquid {
+            rgba(0xFFFFFF78).into()
+        } else if dark {
+            rgba(0xFFFFFF22).into()
+        } else {
+            rgba(0xFFFFFFD0).into()
+        },
+        inner_rim: if is_liquid {
+            with_alpha(if dark { 0xC8F0FF } else { 0xFFFFFF }, if dark { 0x28 } else { 0x80 })
+        } else {
+            Hsla::from(rgba(0))
+        },
+        liquid_lens_bg,
+        liquid_lens_rim,
+        liquid_lens_caustic,
+        liquid_caustic: if is_liquid {
+            with_alpha(0xFFFFFF, if dark { 0x16 } else { 0x44 })
+        } else {
+            Hsla::from(rgba(0))
+        },
+        pill_bg: if is_black {
+            rgb(0x000000).into()
+        } else {
+            with_alpha(base_hex, panel_alpha.max(if is_glass_like { 0x90 } else { 0xE6 }))
+        },
+        input_bg,
+        surface: surf_color,
+        surface_hover,
+        surface_active,
+        card_bg: with_alpha(card_rgb, if is_glass_like { card_a.min(0xA6) } else { 0xF2 }),
+        popover_bg: with_alpha(card_rgb, pop_alpha),
+        tab_pill_bg: liquid_lens_bg,
+        border,
+        border_strong,
+        text,
+        text_dim,
+        text_muted,
+        ok: rgb(if dark { 0x34D399 } else { 0x059669 }).into(),
+        ok_bg: rgba(if dark { 0x34D39926 } else { 0x10B98124 }).into(),
+        warn: rgb(if dark { 0xFBBF24 } else { 0xD97706 }).into(),
+        warn_bg: rgba(if dark { 0xFBBF2424 } else { 0xF59E0B24 }).into(),
+        danger: rgb(danger_u).into(),
+        danger_bg: with_alpha(danger_u, 0x24),
+        hunk: rgb(if dark { 0x7DD3FC } else { 0x0369A1 }).into(),
+        accent_hex,
+        rf_theme: lf.theme.clone(),
+        rf_theme_folder: String::new(),
+        active_theme_id: "rf:look".into(),
+        active_theme_label,
+        active_surface: match material {
+            WindowMaterial::Glass => "liquid".into(),
+            WindowMaterial::Solid if is_black => "oled".into(),
+            WindowMaterial::Solid => "solid".into(),
+            WindowMaterial::Acrylic => "tinted".into(),
+            WindowMaterial::Mica | WindowMaterial::MicaAlt => "obsidian".into(),
+        },
+        active_surface_label,
+        rf_font,
+        rf_found: true,
+        is_liquid,
+        is_tinted: material == WindowMaterial::Acrylic,
+        is_oled,
+        font_family,
+        material,
+        glass_params,
+        text_scale,
+        look_active: true,
+        language,
+    }
+}
+
 pub fn load_palette(cfg: &Config) -> Palette {
+    let look = look::load_current_look();
+    load_palette_with_look(cfg, look.as_ref())
+}
+
+pub fn load_palette_with_look(cfg: &Config, look_file: Option<&LookFile>) -> Palette {
+    if cfg.sync_rustyfiles_theme {
+        if let Some(lf) = look_file {
+            return palette_from_look(cfg, lf);
+        }
+    }
+
     let mut accent_hex = "#00B7C3".to_string();
     let mut rf_theme = "dark".to_string();
     let mut rf_theme_folder = String::new();
     let mut rf_font = String::new();
     let mut rf_found = false;
     let mut dark = true;
+    let mut cli_black = false;
+
+    let cli = look::cli_look();
+    let cli_lang = cli.lang.unwrap_or_else(|| "en".into());
 
     let settings_path = rustyfiles_dir().join("settings.toml");
     if settings_path.is_file() {
@@ -673,6 +1069,10 @@ pub fn load_palette(cfg: &Config) -> Palette {
                     if cfg.sync_rustyfiles_theme {
                         dark = match rf_theme.to_ascii_lowercase().as_str() {
                             "light" => false,
+                            "black" => {
+                                cli_black = true;
+                                true
+                            }
                             "system" | "auto" => !crate::win::platform::apps_use_light_theme(),
                             _ => true,
                         };
@@ -694,13 +1094,28 @@ pub fn load_palette(cfg: &Config) -> Palette {
         }
     }
 
-    // Standalone mode (or when RustyFiles is not installed): use HyperGit's own mode toggle.
-    if !cfg.sync_rustyfiles_theme || !rf_found {
+    // Standalone mode (or when RustyFiles is not installed): honor CLI --theme if syncing, else user override.
+    if cfg.sync_rustyfiles_theme && !rf_found {
+        dark = match cli.theme.as_deref() {
+            Some("light") => false,
+            Some("black") => {
+                cli_black = true;
+                true
+            }
+            Some("dark") => true,
+            Some("system") | None => !crate::win::platform::apps_use_light_theme(),
+            _ => !crate::win::platform::apps_use_light_theme(),
+        };
+    } else if !cfg.sync_rustyfiles_theme {
         dark = cfg.theme_override != "light";
     }
 
-    // Surface finish is ALWAYS HyperGit's own honest style picker (Obsidian / Liquid / Tint / Solid / OLED).
-    let active_surface = normalize_surface(&cfg.glass_style).to_string();
+    // Surface finish is HyperGit's own style picker when not driven by look.json.
+    let active_surface = if cli_black {
+        "oled".to_string()
+    } else {
+        normalize_surface(&cfg.glass_style).to_string()
+    };
     let is_liquid = active_surface == "liquid";
     let is_tinted = active_surface == "tinted";
     let is_oled = active_surface == "oled";
@@ -941,6 +1356,11 @@ pub fn load_palette(cfg: &Config) -> Palette {
             is_tinted,
             is_oled,
             font_family,
+            material: WindowMaterial::Solid,
+            glass_params: None,
+            text_scale: 1.0,
+            look_active: false,
+            language: cli_lang,
         }
     } else {
         let mut base_hex = custom.window_bg.unwrap_or(0xEDF1F7);
@@ -1082,6 +1502,11 @@ pub fn load_palette(cfg: &Config) -> Palette {
             is_tinted,
             is_oled,
             font_family,
+            material: WindowMaterial::Solid,
+            glass_params: None,
+            text_scale: 1.0,
+            look_active: false,
+            language: cli_lang,
         }
     }
 }

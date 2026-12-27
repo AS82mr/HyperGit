@@ -1,23 +1,15 @@
 {
   "id": "hypergit",
   "name": "HyperGit",
-  "version": "1.0.4",
+  "version": "1.1.0",
   "license": "MIT",
   "by": "community",
   "author": "AS82mr",
+  "experimental": true,
   "uninstall": "--uninstall",
   "source": "https://github.com/AS82mr/HyperGit",
-  "repository": "https://github.com/AS82mr/HyperGit",
-  "icon": "https://raw.githubusercontent.com/AS82mr/HyperGit/main/assets/hypergit-256.png",
-  "summary": "Git source control sidebar that follows your active folder in RustyFiles: stage, diff, commit, push, manage branches, revert single files from history, publish new repos, and keep GitHub signed in.",
-  "description": "A standalone Git companion that stays tucked at the edge of your screen (or floats anywhere) and tracks the folder you are viewing in RustyFiles. Review and stage changes, inspect syntax-colored diffs (or hold Diff to preview without losing your scroll), commit, amend, pull, push, switch branches, manage stashes, and roll back individual files from older commits. Organize multiple repos with search, stars, and groups; link uninitialized folders to GitHub with starter .gitignore/README/LICENSE and secret checks; and sign in once via encrypted Windows Credential Manager OAuth. Includes in-app updates and mirrors your RustyFiles theme and font.",
-  "usage": "Open HyperGit, then hover the screen edge (or click the floating pill) to expand it over your current RustyFiles folder. Press Ctrl+Alt+G to toggle from anywhere, Ctrl+Enter to commit, or Ctrl+Shift+Enter to commit and push. For an unlinked folder, click Publish to connect it to a new GitHub repo. Auto-hide, themes, and updates live in Settings.",
-  "platform": ["windows-x64"],
-  "engine": "rf-gpui (DirectX 11)",
-  "launch": {
-    "executable": "hypergit.exe",
-    "args": ["--path", "{folder}", "--show"],
-    "context": ["git_repo", "folder"],
-    "theme_sync": "%APPDATA%\\rustyfiles\\settings.toml"
-  }
+  "icon": "https://github.com/AS82mr/HyperGit/releases/download/v1.1.0/hypergit-256.png",
+  "summary": "Git source control sidebar that follows your active folder and look in rustyfiles",
+  "description": "A standalone Git companion tucked at the edge of your screen (or floating anywhere) that tracks the active folder in rustyfiles. Stage and unstage changes, inspect syntax-colored diffs (or hold Diff to preview without losing your scroll), commit, amend, pull, push, switch branches, manage stashes, revert single files from older commits, organize repositories with search/stars/groups, and connect unlinked folders to GitHub with starter .gitignore, README, LICENSE, and pre-flight secret checks. Follows rustyfiles' look.json live (light, dark and black themes, palette colors, accent, font, text size, and Mica, Mica Alt, Acrylic, Solid, or HyperGlass via rf-glass) and falls back to the Windows system theme when run standalone. Network activity is strictly limited to user-triggered Git commands (fetch, pull, push, ls-remote) and user-triggered Git Credential Manager OAuth sign-in. No telemetry and no self-updater: rustyfiles manages updates. Settings live in %APPDATA%\\hypergit; Start with Windows is off by default and removed by --uninstall.",
+  "usage": "Install and press Open from rustyfiles (Settings › Add-ons), then hover the edge pill (or click the floating orb) to expand it over your current folder. Press Ctrl+Alt+G to toggle from anywhere, Ctrl+Enter to commit, or Ctrl+Shift+Enter to commit and push. For an unlinked folder, click Publish to connect it to a new GitHub repo. Settings and custom themes are stored in %APPDATA%\\hypergit."
 }

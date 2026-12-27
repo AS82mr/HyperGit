@@ -1,0 +1,199 @@
+# Builds HyperGit from a vX.Y.Z tag on GitHub Actions and publishes the release
+# as github-actions[bot]. Normal pushes to main never publish a release.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & package (${{ matrix.arch }})
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+            target-args: ""
+            out-dir: hypergit-rs/target/release
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+            target-args: --target aarch64-pc-windows-msvc
+            out-dir: hypergit-rs/target/aarch64-pc-windows-msvc/release
+    steps:
+      - name: Check out tagged commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Validate tag matches Cargo.toml version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
+            throw "Release tag '$tag' must match vX.Y.Z"
+          }
+          $cargo = Get-Content -Raw -LiteralPath "hypergit-rs/Cargo.toml"
+          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not read version from hypergit-rs/Cargo.toml"
+          }
+          $ver = $Matches[1]
+          if ($tag -ne "v$ver") {
+            throw "Tag '$tag' does not match hypergit-rs/Cargo.toml version 'v$ver'"
+          }
+          & git ls-files --error-unmatch -- hypergit-rs/Cargo.lock | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "hypergit-rs/Cargo.lock must be tracked in git"
+          }
+          "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Verified tag $tag matches Cargo.toml v$ver"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry and build output
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: hypergit-rs
+          key: release-${{ matrix.arch }}
+
+      - name: Run unit tests
+        if: matrix.arch == 'x64'
+        working-directory: hypergit-rs
+        run: cargo test --locked
+
+      - name: Build release binary
+        working-directory: hypergit-rs
+        run: cargo build --release --locked ${{ matrix.target-args }}
+
+      - name: Package zip and verify layout
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:VERSION
+          $arch = "${{ matrix.arch }}"
+          $exe = Join-Path "${{ matrix.out-dir }}" "hypergit.exe"
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            throw "Missing built binary at $exe"
+          }
+          $stage = "dist/stage-$arch"
+          $out = "dist/out-$arch"
+          New-Item -ItemType Directory -Force -Path $stage, $out | Out-Null
+          Copy-Item -LiteralPath $exe -Destination (Join-Path $stage "hypergit.exe")
+          Copy-Item -LiteralPath "LICENSE" -Destination (Join-Path $stage "LICENSE")
+          Copy-Item -LiteralPath "README.md" -Destination (Join-Path $stage "README.md")
+
+          $zipName = "hypergit-$ver-$arch.zip"
+          $zipPath = Join-Path $out $zipName
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -CompressionLevel Optimal
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $zipPath).Path)
+          try {
+            $names = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+            foreach ($n in $names) {
+              if ($n -match '[/\\]') { throw "ZIP contains nested path: $n" }
+            }
+            $exeEntry = $archive.Entries | Where-Object { $_.FullName.Replace('\', '/') -eq 'hypergit.exe' } | Select-Object -First 1
+            if (-not $exeEntry) { throw "ZIP is missing root hypergit.exe" }
+            $stream = $exeEntry.Open()
+            try {
+              $hdr = New-Object byte[] 2
+              [void]$stream.Read($hdr, 0, 2)
+              if ($hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) {
+                throw "hypergit.exe inside ZIP does not start with MZ"
+              }
+            } finally {
+              $stream.Dispose()
+            }
+          } finally {
+            $archive.Dispose()
+          }
+
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $size = (Get-Item -LiteralPath $zipPath).Length
+          Write-Host "Packaged $zipName ($size bytes) sha256=$hash"
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pkg-${{ matrix.arch }}
+          path: dist/out-${{ matrix.arch }}/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out tagged commit for icon
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Download packaged zips
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: pkg-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Copy icon and generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:GITHUB_REF_NAME.TrimStart('v')
+          Copy-Item -LiteralPath "assets/hypergit-256.png" -Destination "release-assets/hypergit-256.png"
+          $zips = Get-ChildItem -LiteralPath "release-assets" -Filter "hypergit-$ver-*.zip" | Sort-Object Name
+          if ($zips.Count -eq 0) { throw "No release zips found for $ver" }
+          $lines = @()
+          foreach ($z in $zips) {
+            $h = (Get-FileHash -LiteralPath $z.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $lines += "$h  $($z.Name)"
+            Write-Host "$($z.Name): size=$($z.Length) sha256=$h"
+          }
+          $utf8 = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "release-assets") "SHA256SUMS.txt"), ($lines -join "`n") + "`n", $utf8)
+
+          $runUrl = "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)"
+          $notes = @(
+            "HyperGit $ver for Windows.",
+            "",
+            "- Built and published by GitHub Actions (``github-actions[bot]``) from tag ``$($env:GITHUB_REF_NAME)`` (commit ``$($env:GITHUB_SHA)``).",
+            "- CI run: $runUrl",
+            "- Unsigned binary. Checksums are in ``SHA256SUMS.txt``.",
+            "- Follows rustyfiles' ``look.json`` live (light, dark, black, colors, accent, font, text size, and Mica/Mica Alt/Acrylic/Solid/HyperGlass via ``rf-glass``).",
+            "- No telemetry, no self-updater: updates are managed by rustyfiles (Settings › Add-ons)."
+          ) -join "`n"
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "release-notes.md"), $notes, $utf8)
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:GITHUB_REF_NAME
+          $ver = $tag.TrimStart('v')
+          $assets = @(Get-ChildItem -LiteralPath "release-assets" -File | ForEach-Object { $_.FullName })
+          & gh release create $tag --repo $env:GITHUB_REPOSITORY --verify-tag --title "HyperGit $ver" --notes-file release-notes.md @assets
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release create failed for $tag"
+          }

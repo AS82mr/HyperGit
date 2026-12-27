@@ -44,10 +44,103 @@ pub mod platform {
 
     const DWMWA_NCRENDERING_POLICY_ID: i32 = 2;
     const DWMWA_EXCLUDED_FROM_PEEK_ID: i32 = 12;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE_ID: i32 = 20;
     const DWMWA_WINDOW_CORNER_PREFERENCE_ID: i32 = 33;
     const DWMWA_BORDER_COLOR_ID: i32 = 34;
     const DWMWA_COLOR_NONE: u32 = 0xFFFFFFFE;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    /// Synchronize RustyFiles' `rf-glass` (HyperGlass or Acrylic blur shader) on a window handle.
+    /// Returns `true` when GPU glass is active (`Starting` or `Running`), or `false` when detached
+    /// or unavailable so the caller can fall back cleanly to a readable Acrylic/Solid surface wash.
+    pub fn sync_glass(
+        hwnd_raw: isize,
+        material: crate::theme::WindowMaterial,
+        dark: bool,
+        glass: Option<crate::look::LookGlass>,
+        shape: Option<[f32; 4]>,
+        radius_px: f32,
+        with_shadow: bool,
+    ) -> bool {
+        if hwnd_raw == 0 {
+            return false;
+        }
+        unsafe {
+            let dark_val: u32 = if dark { 1 } else { 0 };
+            let _ = DwmSetWindowAttribute(
+                HWND(hwnd_raw as *mut _),
+                DWMWINDOWATTRIBUTE(DWMWA_USE_IMMERSIVE_DARK_MODE_ID),
+                &dark_val as *const u32 as *const _,
+                4,
+            );
+        }
+        match material {
+            crate::theme::WindowMaterial::Glass | crate::theme::WindowMaterial::Acrylic => {
+                if material == crate::theme::WindowMaterial::Glass {
+                    let g = glass.unwrap_or_default();
+                    rf_glass::set_look(rf_glass::LookParams {
+                        frost: g.frost.min(100) as f32,
+                        tint: g.tint.min(100) as f32,
+                        refraction: g.refraction.min(100) as f32,
+                        saturation: g.saturation.min(100) as f32,
+                    });
+                    rf_glass::set_effects(hwnd_raw, rf_glass::GlassEffects::default());
+                } else {
+                    rf_glass::set_effects(
+                        hwnd_raw,
+                        rf_glass::GlassEffects {
+                            acrylic: 1.0,
+                            ..Default::default()
+                        },
+                    );
+                }
+
+                let opts = rf_glass::GlassOptions {
+                    dark,
+                    radius_px: Some(radius_px.max(0.0)),
+                    cut_corners: true,
+                    shape,
+                    shadow: if with_shadow {
+                        Some(rf_glass::Shadow::SOFT)
+                    } else {
+                        None
+                    },
+                    notch_ear: None,
+                };
+
+                match rf_glass::state(hwnd_raw) {
+                    rf_glass::GlassState::Off => {
+                        if rf_glass::attach_with(hwnd_raw, opts) {
+                            rf_glass::shown(hwnd_raw);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    rf_glass::GlassState::Starting | rf_glass::GlassState::Running => {
+                        rf_glass::set_options(hwnd_raw, opts);
+                        true
+                    }
+                    rf_glass::GlassState::Failed(_) => {
+                        rf_glass::detach(hwnd_raw);
+                        false
+                    }
+                }
+            }
+            _ => {
+                if rf_glass::state(hwnd_raw) != rf_glass::GlassState::Off {
+                    rf_glass::detach(hwnd_raw);
+                }
+                false
+            }
+        }
+    }
+
+    pub fn detach_glass(hwnd_raw: isize) {
+        if hwnd_raw != 0 && rf_glass::state(hwnd_raw) != rf_glass::GlassState::Off {
+            rf_glass::detach(hwnd_raw);
+        }
+    }
 
     pub const SHOW_EVENT_NAME: &str = "Local\\HyperGit_Show_Event";
 

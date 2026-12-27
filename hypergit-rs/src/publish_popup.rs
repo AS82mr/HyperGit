@@ -16,7 +16,7 @@ use gpui_kit::*;
 
 use crate::git::{self, GitignoreTemplate, PreflightReport};
 use crate::spring::{Motion, SpringSpec};
-use crate::theme::Palette;
+use crate::theme::{Palette, WindowMaterial};
 use crate::view::{HyperGitView, display_path, lerp_hsla, vec_icon};
 use crate::win::platform;
 
@@ -26,6 +26,7 @@ const HEADER_H: f32 = 54.0;
 const FOOTER_H: f32 = 52.0;
 
 pub struct PublishRepoView {
+    hwnd: isize,
     dir: String,
     folder_name: String,
     palette: Palette,
@@ -57,6 +58,7 @@ pub struct PublishRepoView {
 
 impl PublishRepoView {
     pub fn new(
+        hwnd: isize,
         dir: String,
         palette: Palette,
         reduced: bool,
@@ -106,6 +108,7 @@ impl PublishRepoView {
         remote_input.update(cx, |inp, cx| inp.focus(window, cx));
 
         let mut this = Self {
+            hwnd,
             dir: dir.clone(),
             folder_name,
             palette,
@@ -366,6 +369,7 @@ impl Render for PublishRepoView {
         let open_t = self.open_anim.sample(now).clamp(0.0, 1.0);
 
         if self.closing && open_t <= 0.02 && !self.open_anim.is_moving() {
+            platform::detach_glass(self.hwnd);
             window.remove_window();
             return div().into_any_element();
         }
@@ -378,6 +382,28 @@ impl Render for PublishRepoView {
         let card_h = full_h * (0.94 + 0.06 * open_t);
 
         let p = self.palette.clone();
+        let scale = window.scale_factor();
+        let glass_active = if matches!(p.material, WindowMaterial::Glass | WindowMaterial::Acrylic) {
+            let cx_off = (win_w - card_w) * 0.5;
+            let cy_off = (win_h - card_h) * 0.5;
+            platform::sync_glass(
+                self.hwnd,
+                p.material,
+                p.dark,
+                p.glass_params,
+                Some([cx_off * scale, cy_off * scale, card_w * scale, card_h * scale]),
+                22.0 * scale,
+                open_t > 0.1,
+            )
+        } else {
+            platform::detach_glass(self.hwnd);
+            false
+        };
+        let card_bg = if glass_active {
+            p.panel_bg
+        } else {
+            with_alpha(p.popover_bg, 0.97)
+        };
         let slug = self.folder_slug();
         let gh_url = format!("https://github.com/new?name={slug}");
         let remote_val = self.remote_input.read(cx).value().to_string();
@@ -453,7 +479,7 @@ impl Render for PublishRepoView {
                 .h(px(card_h))
                 .opacity(open_t)
                 .rounded(px(22.0))
-                .bg(with_alpha(p.popover_bg, 0.97))
+                .bg(card_bg)
                 .border_1()
                 .border_color(p.border_strong)
                 .shadow_lg()

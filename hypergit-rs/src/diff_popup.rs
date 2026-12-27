@@ -11,7 +11,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::spring::{Motion, SpringSpec};
-use crate::theme::Palette;
+use crate::theme::{Palette, WindowMaterial};
+use crate::win::platform;
 
 pub const POPUP_W: f32 = 760.0;
 pub const POPUP_H: f32 = 540.0;
@@ -20,6 +21,7 @@ const FOOTER_H: f32 = 30.0;
 const LINE_H: f32 = 19.0;
 
 pub struct HoldDiffView {
+    hwnd: isize,
     title: String,
     badge: String,
     subtitle: String,
@@ -38,6 +40,7 @@ pub struct HoldDiffView {
 
 impl HoldDiffView {
     pub fn new(
+        hwnd: isize,
         title: String,
         badge: String,
         subtitle: String,
@@ -49,6 +52,7 @@ impl HoldDiffView {
             open_anim.set_target_with(1.0, SpringSpec::new(32.0, 0.82), 0.0, true);
         }
         Self {
+            hwnd,
             title,
             badge,
             subtitle,
@@ -120,6 +124,7 @@ impl Render for HoldDiffView {
         let open_t = self.open_anim.sample(now).clamp(0.0, 1.0);
 
         if self.closing && open_t <= 0.02 && !self.open_anim.is_moving() {
+            platform::detach_glass(self.hwnd);
             window.remove_window();
             return div().into_any_element();
         }
@@ -148,6 +153,28 @@ impl Render for HoldDiffView {
         let clamped_scroll = self.scroll_y.clamp(0.0, max_s);
 
         let p = self.palette.clone();
+        let scale = window.scale_factor();
+        let glass_active = if matches!(p.material, WindowMaterial::Glass | WindowMaterial::Acrylic) {
+            let cx_off = (win_w - card_w) * 0.5;
+            let cy_off = (win_h - card_h) * 0.5;
+            platform::sync_glass(
+                self.hwnd,
+                p.material,
+                p.dark,
+                p.glass_params,
+                Some([cx_off * scale, cy_off * scale, card_w * scale, card_h * scale]),
+                22.0 * scale,
+                open_t > 0.1,
+            )
+        } else {
+            platform::detach_glass(self.hwnd);
+            false
+        };
+        let card_bg = if glass_active {
+            p.panel_bg
+        } else {
+            with_alpha_hsla(p.popover_bg, 0.97)
+        };
         let start_idx = (clamped_scroll / LINE_H).floor().max(0.0) as usize;
         let y_rem = -(clamped_scroll % LINE_H);
         let vis_count = (body_h / LINE_H).ceil() as usize + 2;
@@ -185,7 +212,7 @@ impl Render for HoldDiffView {
                 .h(px(card_h))
                 .opacity(open_t)
                 .rounded(px(22.0))
-                .bg(with_alpha_hsla(p.popover_bg, 0.97))
+                .bg(card_bg)
                 .border_1()
                 .border_color(p.border_strong)
                 .shadow_lg()
@@ -264,7 +291,7 @@ impl Render for HoldDiffView {
                                                 .gap(px(7.0))
                                                 .child(
                                                     div()
-                                                        .text_size(px(13.0))
+                                                        .text_size(p.fs(13.0))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(p.text)
                                                         .truncate()
@@ -396,7 +423,7 @@ impl Render for HoldDiffView {
                                                     .flex_1()
                                                     .min_w_0()
                                                     .truncate()
-                                                    .text_size(px(11.3))
+                                                    .text_size(p.fs(11.3))
                                                     .text_color(fg)
                                                     .child(if ln.is_empty() { " ".to_string() } else { ln.clone() }),
                                             )

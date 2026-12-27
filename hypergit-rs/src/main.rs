@@ -13,12 +13,11 @@ mod auth;
 mod config;
 mod diff_popup;
 mod git;
-mod island_bridge;
+mod look;
 mod publish_popup;
 mod spring;
 mod theme;
 mod tracker;
-mod updater;
 mod view;
 mod win;
 
@@ -51,13 +50,16 @@ fn main() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("hypergit {}", updater::CURRENT_VERSION);
+        println!("hypergit {}", config::CURRENT_VERSION);
         return;
     }
     if args.iter().any(|a| a == "--uninstall") {
         let _ = win::platform::set_autostart(false);
         return;
     }
+    // Parse --theme and --lang from rustyfiles (unknown args are silently ignored).
+    look::init_cli(look::parse_cli_args(&args));
+
     let config_override = args
         .windows(2)
         .find(|w| w[0] == "--config")
@@ -67,7 +69,8 @@ fn main() {
     }
 
     let wait_pid = args.iter().any(|a| a == "--wait-pid");
-    let start_expanded = args.iter().any(|a| a == "--show" || a == "--accounts");
+    let start_hidden = args.iter().any(|a| a == "--hidden");
+    let start_expanded = !start_hidden || args.iter().any(|a| a == "--show" || a == "--accounts");
     let start_accounts = args.iter().any(|a| a == "--accounts");
     let initial_path = args
         .windows(2)
@@ -76,7 +79,7 @@ fn main() {
         .unwrap_or_default();
 
     let mutex_name = if let Some(ref cfg_p) = config_override {
-        let h = updater::sha256_bytes(cfg_p.as_bytes());
+        let h = config::sha256_bytes(cfg_p.as_bytes());
         format!("Local\\HyperGit_Cfg_{}", &h[..12])
     } else {
         "Local\\HyperGit_Native_GPUI".to_string()
@@ -100,14 +103,13 @@ fn main() {
     } else {
         let inst = win::platform::SingleInstance::acquire(&mutex_name);
         if !inst.is_first {
-            if start_expanded {
+            if !start_hidden {
                 win::platform::signal_existing_show();
             }
             return;
         }
         inst
     };
-    updater::cleanup_old_binary();
 
     let initial_cfg = config::load();
     let initial_dock = initial_cfg.dock();
@@ -177,6 +179,9 @@ fn main() {
             let main_win_id: std::rc::Rc<std::cell::Cell<Option<WindowId>>> =
                 std::rc::Rc::new(std::cell::Cell::new(None));
             let main_win_id_open = main_win_id.clone();
+            let main_hwnd_slot: std::rc::Rc<std::cell::Cell<isize>> =
+                std::rc::Rc::new(std::cell::Cell::new(0));
+            let main_hwnd_open = main_hwnd_slot.clone();
 
             let opening = gpui_kit::open_window(options, cx, move |window, cx| {
                 main_win_id_open.set(Some(Window::window_handle(window).window_id()));
@@ -188,6 +193,7 @@ fn main() {
                         _ => None,
                     })
                     .unwrap_or(0);
+                main_hwnd_open.set(hwnd_raw);
                 let scale = window.scale_factor();
                 window.set_background_appearance(WindowBackgroundAppearance::Transparent);
                 win::platform::init_island_async(hwnd_raw, initial_dock, initial_frac, initial_mx, initial_my, initial_fx, initial_fy);
@@ -510,8 +516,10 @@ fn main() {
             .detach();
 
             let main_win_id_close = main_win_id.clone();
+            let main_hwnd_close = main_hwnd_slot.clone();
             cx.on_window_closed(move |cx, closed_id| {
                 if main_win_id_close.get() == Some(closed_id) {
+                    win::platform::detach_glass(main_hwnd_close.get());
                     stop.store(true, Ordering::Relaxed);
                     cx.quit();
                 }

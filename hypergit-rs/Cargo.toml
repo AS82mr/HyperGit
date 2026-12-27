@@ -1,10 +1,10 @@
 [package]
 name = "hypergit"
-version = "1.0.4"
+version = "1.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "240Hz native GPUI Dynamic Island Source Control companion add-on for rustyfiles"
+description = "Standalone Git source control companion add-on for rustyfiles"
 
 [dependencies]
 gpui-kit = "=1.0.0"
@@ -17,6 +17,7 @@ anyhow = "1"
 dirs = "6"
 
 [target.'cfg(windows)'.dependencies]
+rf-glass = { git = "https://github.com/gelenmedya/rustyfiles", rev = "471d0a4c523c4435491bff1a769a6c700aa6c0f5" }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

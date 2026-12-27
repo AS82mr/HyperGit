@@ -12,12 +12,11 @@ use crate::auth::{self, AuthStatus};
 use crate::config::{self, Config, DockMode};
 use crate::diff_popup::{HoldDiffView, POPUP_H, POPUP_W};
 use crate::git::{self, BranchInfo, CommitInfo, FileItem, FileSection, OpResult, RepoStatus, StashInfo};
-use crate::island_bridge;
+use crate::look::LookWatcher;
 use crate::publish_popup::{PUBLISH_H, PUBLISH_W, PublishRepoView};
 use crate::spring::{IslandRig, MotionPreset};
-use crate::theme::{self, CustomThemeDraft, Palette, ThemeEntry, ThemeSource};
+use crate::theme::{self, CustomThemeDraft, Palette, ThemeEntry, ThemeSource, WindowMaterial};
 use crate::tracker::{RecentRepo, RustyFilesTracker};
-use crate::updater::{self, CheckResult, UpdateInfo};
 use crate::win::platform;
 
 actions!(hypergit, [CloseOverlay, QuickCommit, QuickCommitPush]);
@@ -326,11 +325,6 @@ pub struct HyperGitView {
     hold_popup: Option<WindowHandle<HoldDiffView>>,
     publish_popup: Option<WindowHandle<PublishRepoView>>,
 
-    update_checking: bool,
-    update_installing: bool,
-    update_available: Option<UpdateInfo>,
-    update_status_text: String,
-
     repo_search_input: Entity<InputState>,
     repo_filter: String,
     commit_input: Entity<InputState>,
@@ -457,10 +451,6 @@ impl HyperGitView {
             hold_preview_gen: 0,
             hold_popup: None,
             publish_popup: None,
-            update_checking: false,
-            update_installing: false,
-            update_available: None,
-            update_status_text: format!("Up to date · v{}", updater::CURRENT_VERSION),
             repo_search_input,
             repo_filter: "all".into(),
             commit_input,
@@ -492,18 +482,6 @@ impl HyperGitView {
         }
         this.spawn_refresh_loop(cx);
         this.trigger_auth_refresh(cx);
-        island_bridge::register(updater::CURRENT_VERSION, &this.palette.accent_hex);
-        if this.cfg.auto_check_updates {
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(4)).await;
-                let _ = this.update(cx, |v, cx| {
-                    if v.cfg.auto_check_updates {
-                        v.trigger_update_check(true, cx);
-                    }
-                });
-            })
-            .detach();
-        }
         this
     }
 
@@ -932,14 +910,6 @@ impl HyperGitView {
         let duration = Duration::from_secs_f32(secs);
         let title = title.into();
         let subtitle = subtitle.into();
-        if matches!(kind, ToastKind::Commit | ToastKind::Push | ToastKind::CleanTree | ToastKind::Error) {
-            let acc = match kind {
-                ToastKind::Error => "#F87171".to_string(),
-                ToastKind::Push | ToastKind::CleanTree => "#34D399".to_string(),
-                _ => self.palette.accent_hex.clone(),
-            };
-            island_bridge::send_notify(&title, &subtitle, &acc);
-        }
         self.toast = Some(Toast {
             kind,
             title,
@@ -997,11 +967,10 @@ impl HyperGitView {
         })
         .detach();
 
-        // Fast active-folder + git-status + live RustyFiles theme sync loop
+        // Fast active-folder + git-status + live look.json theme sync loop
         cx.spawn(async move |this, cx| {
+            let mut look_watcher = LookWatcher::new();
             let mut last_theme = Instant::now() - Duration::from_secs(10);
-            let mut last_hub_reg = Instant::now();
-            let mut last_hub_sig = String::new();
             loop {
                 let (cfg_snap, prev_root, theme_ver, gen_snap) = match this.update(cx, |v, _| (v.cfg.clone(), v.repo_root.clone(), v.theme_version, v.repo_gen)) {
                     Ok(x) => x,
@@ -1027,9 +996,10 @@ impl HyperGitView {
                     })
                     .await;
 
-                let theme_update = if last_theme.elapsed() >= Duration::from_secs(1) {
+                let look_changed = look_watcher.poll_changed();
+                let theme_update = if look_changed.is_some() || last_theme.elapsed() >= Duration::from_secs(1) {
                     last_theme = Instant::now();
-                    let pal = theme::load_palette(&cfg_snap);
+                    let pal = theme::load_palette_with_look(&cfg_snap, look_watcher.current());
                     let list = theme::list_all_themes(pal.dark);
                     Some((pal, list))
                 } else {
@@ -1056,27 +1026,6 @@ impl HyperGitView {
                         v.git_status = status;
                         v.rebuild_flat_rows();
                         v.loading_repo = false;
-                        // Keep dcIsland Hub synced (periodic re-register handles dcIsland starting later)
-                        let acc_hex = v.palette.accent_hex.clone();
-                        if last_hub_reg.elapsed() >= Duration::from_secs(8) {
-                            last_hub_reg = Instant::now();
-                            island_bridge::register(updater::CURRENT_VERSION, &acc_hex);
-                            last_hub_sig.clear();
-                        }
-                        let (rname, br, dirty) = if let Some(ref st) = v.git_status {
-                            let rn = Path::new(&v.repo_root)
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                            (rn, st.branch.clone(), st.total_changes(v.cfg.show_untracked))
-                        } else {
-                            (String::new(), String::new(), 0)
-                        };
-                        let sig = format!("{rname}|{br}|{dirty}|{acc_hex}");
-                        if sig != last_hub_sig {
-                            last_hub_sig = sig;
-                            island_bridge::send_activity(&rname, &br, dirty, &acc_hex);
-                        }
                         if changed_repo {
                             v.repo_gen = v.repo_gen.wrapping_add(1);
                             v.expanded_commit = None;
@@ -1096,7 +1045,7 @@ impl HyperGitView {
                     cx.notify();
                 });
 
-                cx.background_executor().timer(Duration::from_secs_f32(poll_sec)).await;
+                cx.background_executor().timer(Duration::from_secs_f32(poll_sec.min(0.6))).await;
             }
         })
         .detach();
@@ -1142,14 +1091,6 @@ impl HyperGitView {
                 v.git_status = st;
                 v.rebuild_flat_rows();
                 v.loading_repo = false;
-                if let Some(ref st) = v.git_status {
-                    let rn = Path::new(&v.repo_root)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    let dirty = st.total_changes(v.cfg.show_untracked);
-                    island_bridge::send_activity(&rn, &st.branch, dirty, &v.palette.accent_hex);
-                }
                 cx.notify();
             });
         })
@@ -1215,103 +1156,6 @@ impl HyperGitView {
                 v.auth = st;
                 v.pending_seed_identity = true;
                 cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn trigger_update_check(&mut self, silent_if_current: bool, cx: &mut Context<Self>) {
-        if self.update_checking || self.update_installing {
-            return;
-        }
-        self.update_checking = true;
-        self.update_status_text = "Checking GitHub Releases…".into();
-        let include_beta = self.cfg.beta_updates;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { updater::check_for_updates(include_beta) })
-                .await;
-            let _ = this.update(cx, |v, cx| {
-                v.update_checking = false;
-                match res {
-                    CheckResult::Available(info) => {
-                        let ver = info.version.clone();
-                        let tag_lbl = if info.prerelease { format!("v{ver} (Beta)") } else { format!("v{ver}") };
-                        v.update_available = Some(info);
-                        v.update_status_text = format!("Update available: {tag_lbl}");
-                        if v.cfg.auto_install_updates && silent_if_current {
-                            v.trigger_update_install(cx);
-                        } else {
-                            v.notify_toast(
-                                ToastKind::Info,
-                                format!("Update {tag_lbl} available"),
-                                "Open Settings → Updates to install cleanly.",
-                                false,
-                                cx,
-                            );
-                        }
-                    }
-                    CheckResult::UpToDate { current } => {
-                        v.update_available = None;
-                        v.update_status_text = format!("Up to date · v{current}");
-                        if !silent_if_current {
-                            v.notify_toast(
-                                ToastKind::Success,
-                                format!("HyperGit v{current} is up to date"),
-                                if include_beta { "Channel: Stable + Beta" } else { "Channel: Stable" },
-                                false,
-                                cx,
-                            );
-                        }
-                    }
-                    CheckResult::Error(e) => {
-                        v.update_status_text = "Could not check for updates".into();
-                        if !silent_if_current {
-                            v.notify_toast(ToastKind::Error, "Update check failed", e, false, cx);
-                        }
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn trigger_update_install(&mut self, cx: &mut Context<Self>) {
-        if self.update_installing {
-            return;
-        }
-        let Some(info) = self.update_available.clone() else {
-            return;
-        };
-        let ver = info.version.clone();
-        self.update_installing = true;
-        self.update_status_text = format!("Downloading & verifying v{ver}…");
-        self.notify_toast(
-            ToastKind::Info,
-            format!("Installing v{ver}…"),
-            "Verifying SHA-256 and keeping all your settings.",
-            false,
-            cx,
-        );
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { updater::download_and_install(&info) })
-                .await;
-            let _ = this.update(cx, |v, cx| match res {
-                Ok(_) => {
-                    cx.quit();
-                }
-                Err(e) => {
-                    v.update_installing = false;
-                    v.update_status_text = format!("Update failed: {e}");
-                    v.notify_toast(ToastKind::Error, "Update failed", e, false, cx);
-                    cx.notify();
-                }
             });
         })
         .detach();
@@ -1538,7 +1382,7 @@ impl HyperGitView {
             let sc = window.scale_factor();
             window.set_background_appearance(WindowBackgroundAppearance::Transparent);
             platform::init_modal_async(hwnd_raw, cur_x, cur_y, lw, lh, sc);
-            cx.new(|cx| PublishRepoView::new(target, pal, reduced, parent_weak, window, cx))
+            cx.new(|cx| PublishRepoView::new(hwnd_raw, target, pal, reduced, parent_weak, window, cx))
         });
 
         cx.spawn(async move |this, cx| {
@@ -1622,7 +1466,7 @@ impl HyperGitView {
             let sc = window.scale_factor();
             window.set_background_appearance(WindowBackgroundAppearance::Transparent);
             platform::init_popup_async(hwnd_raw, cur_x, cur_y, lw, lh, sc);
-            cx.new(|_| HoldDiffView::new(title, badge, subtitle, pal, reduced))
+            cx.new(|_| HoldDiffView::new(hwnd_raw, title, badge, subtitle, pal, reduced))
         });
 
         cx.spawn(async move |this, cx| {
@@ -2164,9 +2008,9 @@ impl HyperGitView {
                                 .justify_center()
                                 .child(vec_icon(IconName::FolderOpen, 20.0, p.accent)),
                         )
-                        .child(div().text_size(px(13.8)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title))
+                        .child(div().text_size(p.fs(13.8)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title))
                         .when(!dir.is_empty(), |el| {
-                            el.child(div().text_size(px(11.0)).text_color(p.text_muted).child(display_path(&dir)))
+                            el.child(div().text_size(p.fs(11.0)).text_color(p.text_muted).child(display_path(&dir)))
                         })
                         .when(!self.loading_repo && !self.active_dir.is_empty(), |el| {
                             let d_pub = self.active_dir.clone();
@@ -2193,7 +2037,7 @@ impl HyperGitView {
                                     .flex()
                                     .flex_col()
                                     .gap(px(5.0))
-                                    .child(div().text_size(px(10.0)).font_weight(FontWeight::BOLD).text_color(p.text_muted).child("RECENTLY VISITED IN RUSTYFILES"))
+                                    .child(div().text_size(p.fs(10.0)).font_weight(FontWeight::BOLD).text_color(p.text_muted).child("RECENTLY VISITED IN RUSTYFILES"))
                                     .children(self.recent_repos.iter().take(6).enumerate().map(|(i, r)| {
                                         let rp = r.path.clone();
                                         div()
@@ -2213,8 +2057,8 @@ impl HyperGitView {
                                                 config::save(&this.cfg);
                                                 this.switch_repo(rp.clone(), cx);
                                             }))
-                                            .child(div().text_size(px(12.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(r.name.clone()))
-                                            .child(div().text_size(px(10.2)).text_color(p.text_muted).truncate().child(display_path(&r.path)))
+                                            .child(div().text_size(p.fs(12.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(r.name.clone()))
+                                            .child(div().text_size(p.fs(10.2)).text_color(p.text_muted).truncate().child(display_path(&r.path)))
                                     })),
                             )
                         }),
@@ -2260,7 +2104,7 @@ impl HyperGitView {
                                 .child(vec_icon(IconName::CloudUpload, 13.5, p.accent))
                                 .child(
                                     div()
-                                        .text_size(px(10.8))
+                                        .text_size(p.fs(10.8))
                                         .text_color(p.text)
                                         .truncate()
                                         .child("Local repo · Not published yet"),
@@ -2291,7 +2135,7 @@ impl HyperGitView {
                         .items_center()
                         .gap(px(7.0))
                         .child(vec_icon(IconName::CircleAlert, 14.0, p.warn))
-                        .child(div().text_size(px(11.0)).text_color(p.text).child(format!("{} in progress — resolve conflicts first.", st.in_progress.to_uppercase()))),
+                        .child(div().text_size(p.fs(11.0)).text_color(p.text).child(format!("{} in progress — resolve conflicts first.", st.in_progress.to_uppercase()))),
                 )
             })
             // Commit Composer (fixed at top, never scrolls away!)
@@ -2350,7 +2194,7 @@ impl HyperGitView {
                                             .justify_center()
                                             .when(amend, |el| el.child(vec_icon(IconName::Check, 10.5, p.accent_fg))),
                                     )
-                                    .child(div().text_size(px(11.2)).text_color(p.text_dim).child("Amend")),
+                                    .child(div().text_size(p.fs(11.2)).text_color(p.text_dim).child("Amend")),
                             )
                             .child(
                                 div()
@@ -2403,7 +2247,7 @@ impl HyperGitView {
                         .border_1()
                         .border_color(p.border)
                         .child(vec_icon(IconName::CircleCheck, 24.0, p.ok))
-                        .child(div().text_size(px(12.8)).font_weight(FontWeight::MEDIUM).text_color(p.text).child("Working tree clean"))
+                        .child(div().text_size(p.fs(12.8)).font_weight(FontWeight::MEDIUM).text_color(p.text).child("Working tree clean"))
                         .when(!has_origin, |col| {
                             col.child(self.primary_btn("btn-clean-publish", Some(IconName::CloudUpload), "Publish to GitHub", cx.listener(move |this, _, _, cx| {
                                 this.open_publish_wizard(pub_root_clean.clone(), cx);
@@ -2472,7 +2316,7 @@ impl HyperGitView {
                                             .items_center()
                                             .gap(px(6.0))
                                             .child(vec_icon(IconName::Archive, 13.5, p.accent))
-                                            .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(format!("Stashes ({})", self.stashes.len()))),
+                                            .child(div().text_size(p.fs(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(format!("Stashes ({})", self.stashes.len()))),
                                     )
                                     .child(self.chip_btn("stash-push", Some(IconName::Plus), "Stash", true, false, cx.listener(|this, _, _, cx| {
                                         let msg = this.stash_input.read(cx).value().to_string();
@@ -2483,7 +2327,7 @@ impl HyperGitView {
                                     }))),
                             )
                             .child(div().rounded(px(9.0)).border_1().border_color(p.border).bg(p.input_bg).child(Input::new(&self.stash_input).appearance(false)))
-                            .when(self.stashes.is_empty(), |el| el.child(div().text_size(px(11.0)).text_color(p.text_muted).child("No stashes saved.")))
+                            .when(self.stashes.is_empty(), |el| el.child(div().text_size(p.fs(11.0)).text_color(p.text_muted).child("No stashes saved.")))
                             .children(self.stashes.iter().enumerate().map(|(i, s)| {
                                 let ref_p = s.reference.clone();
                                 let ref_d = s.reference.clone();
@@ -2496,7 +2340,7 @@ impl HyperGitView {
                                     .p(px(7.0))
                                     .rounded(px(9.0))
                                     .bg(p.input_bg)
-                                    .child(div().flex_1().min_w_0().truncate().text_size(px(11.2)).text_color(p.text).child(format!("{} · {}", s.reference, s.message)))
+                                    .child(div().flex_1().min_w_0().truncate().text_size(p.fs(11.2)).text_color(p.text).child(format!("{} · {}", s.reference, s.message)))
                                     .child(
                                         div()
                                             .flex()
@@ -2533,7 +2377,7 @@ impl HyperGitView {
                                             .items_center()
                                             .gap(px(6.0))
                                             .child(vec_icon(IconName::Clock, 13.5, p.accent))
-                                            .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Recent Commits")),
+                                            .child(div().text_size(p.fs(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Recent Commits")),
                                     )
                                     .child(self.chip_btn("undo-hist", Some(IconName::Undo2), "Undo Last", false, false, cx.listener(|this, _, _, cx| {
                                         this.confirm = Some(("Undo last commit? (Changes stay staged)".into(), ConfirmAction::UndoCommit));
@@ -2563,7 +2407,7 @@ impl HyperGitView {
                                         )
                                 }))
                             })
-                            .when(commits_snap.is_empty() && !is_loading_hist, |el| el.child(div().text_size(px(11.0)).text_color(p.text_muted).child("No commits yet.")))
+                            .when(commits_snap.is_empty() && !is_loading_hist, |el| el.child(div().text_size(p.fs(11.0)).text_color(p.text_muted).child("No commits yet.")))
                             .children(commits_snap.iter().enumerate().map(|(ci, c)| {
                                 let rev_row = ((hist_rev - (ci.min(8) as f32) * 0.04) / 0.65).clamp(0.0, 1.0);
                                 let is_open = expanded_hash.as_deref() == Some(c.hash.as_str());
@@ -2613,7 +2457,7 @@ impl HyperGitView {
                                                     .items_center()
                                                     .justify_between()
                                                     .gap(px(6.0))
-                                                    .child(div().flex_1().min_w_0().text_size(px(11.7)).font_weight(FontWeight::MEDIUM).text_color(p.text).truncate().child(c.subject.clone()))
+                                                    .child(div().flex_1().min_w_0().text_size(p.fs(11.7)).font_weight(FontWeight::MEDIUM).text_color(p.text).truncate().child(c.subject.clone()))
                                                     .child(
                                                         div()
                                                             .flex()
@@ -2634,7 +2478,7 @@ impl HyperGitView {
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(7.0))
-                                                    .text_size(px(10.1))
+                                                    .text_size(p.fs(10.1))
                                                     .child(
                                                         div()
                                                             .id(ElementId::Name(format!("cm-sha-{ci}").into()))
@@ -2695,7 +2539,7 @@ impl HyperGitView {
                                                                 .gap(px(6.0))
                                                                 .child(
                                                                     div()
-                                                                        .text_size(px(9.8))
+                                                                        .text_size(p.fs(9.8))
                                                                         .font_weight(FontWeight::BOLD)
                                                                         .text_color(p.text_muted)
                                                                         .child(format!("{} FILE{}", files_snap.len(), if files_snap.len() == 1 { "" } else { "S" })),
@@ -2720,13 +2564,13 @@ impl HyperGitView {
                                                         ),
                                                 )
                                                 .when(files_snap.is_empty(), |el| {
-                                                    el.child(div().text_size(px(10.5)).text_color(p.text_muted).child("No file changes recorded."))
+                                                    el.child(div().text_size(p.fs(10.5)).text_color(p.text_muted).child("No file changes recorded."))
                                                 })
                                                 .when(!files_snap.is_empty(), |el| {
                                                     el.child(
                                                         div()
                                                             .flex_shrink_0()
-                                                            .text_size(px(9.6))
+                                                            .text_size(p.fs(9.6))
                                                             .text_color(p.text_muted)
                                                             .child("Hold Diff to preview & scroll · Undo reverts just that file."),
                                                     )
@@ -2773,7 +2617,7 @@ impl HyperGitView {
                                                                 .rounded(px(4.0))
                                                                 .bg(b_bg)
                                                                 .text_color(b_fg)
-                                                                .text_size(px(9.0))
+                                                                .text_size(p.fs(9.0))
                                                                 .font_weight(FontWeight::BOLD)
                                                                 .flex()
                                                                 .items_center()
@@ -2786,9 +2630,9 @@ impl HyperGitView {
                                                                 .min_w_0()
                                                                 .flex()
                                                                 .flex_col()
-                                                                .child(div().text_size(px(10.8)).text_color(p.text).truncate().child(base))
+                                                                .child(div().text_size(p.fs(10.8)).text_color(p.text).truncate().child(base))
                                                                 .when(!dir_part.is_empty(), |col| {
-                                                                    col.child(div().text_size(px(9.3)).text_color(p.text_muted).truncate().child(dir_part))
+                                                                    col.child(div().text_size(p.fs(9.3)).text_color(p.text_muted).truncate().child(dir_part))
                                                                 }),
                                                         )
                                                         .child(
@@ -2809,7 +2653,7 @@ impl HyperGitView {
                                                                         .flex()
                                                                         .items_center()
                                                                         .gap(px(3.5))
-                                                                        .text_size(px(9.8))
+                                                                        .text_size(p.fs(9.8))
                                                                         .font_weight(FontWeight::MEDIUM)
                                                                         .text_color(p.accent)
                                                                         .cursor_pointer()
@@ -2901,9 +2745,9 @@ impl HyperGitView {
                                         .items_center()
                                         .gap(px(6.0))
                                         .child(vec_icon(IconName::ShieldAlert, 15.0, p.warn))
-                                        .child(div().text_size(px(11.8)).font_weight(FontWeight::BOLD).text_color(p.text).child("Plaintext credential store detected")),
+                                        .child(div().text_size(p.fs(11.8)).font_weight(FontWeight::BOLD).text_color(p.text).child("Plaintext credential store detected")),
                                 )
-                                .child(div().text_size(px(10.8)).text_color(p.text_dim).child("Git is using credential.helper=store instead of Windows Credential Manager, which can break GitHub logins or re-prompt."))
+                                .child(div().text_size(p.fs(10.8)).text_color(p.text_dim).child("Git is using credential.helper=store instead of Windows Credential Manager, which can break GitHub logins or re-prompt."))
                                 .child(
                                     div()
                                         .flex()
@@ -2941,7 +2785,7 @@ impl HyperGitView {
                                             .items_center()
                                             .gap(px(6.0))
                                             .child(vec_icon(IconName::ShieldCheck, 14.0, p.accent))
-                                            .child(div().text_size(px(12.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("GitHub Accounts")),
+                                            .child(div().text_size(p.fs(12.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("GitHub Accounts")),
                                     )
                                     .child(
                                         div()
@@ -2950,7 +2794,7 @@ impl HyperGitView {
                                             .rounded(px(99.0))
                                             .bg(if self.auth.using_manager { p.ok_bg } else { p.warn_bg })
                                             .text_color(if self.auth.using_manager { p.ok } else { p.warn })
-                                            .text_size(px(10.0))
+                                            .text_size(p.fs(10.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(if self.auth.using_manager {
                                                 format!("GCM {}", self.auth.gcm_version)
@@ -2959,9 +2803,9 @@ impl HyperGitView {
                                             }),
                                     ),
                             )
-                            .child(div().text_size(px(10.8)).text_color(p.text_dim).child("Sign in once via browser OAuth—tokens stay encrypted in Windows Credential Manager across Git, VS Code & RustyFiles."))
+                            .child(div().text_size(p.fs(10.8)).text_color(p.text_dim).child("Sign in once via browser OAuth—tokens stay encrypted in Windows Credential Manager across Git, VS Code & RustyFiles."))
                             .when(self.auth.accounts.is_empty(), |el| {
-                                el.child(div().text_size(px(11.0)).text_color(p.text_muted).child("No GitHub accounts linked in vault yet."))
+                                el.child(div().text_size(p.fs(11.0)).text_color(p.text_muted).child("No GitHub accounts linked in vault yet."))
                             })
                             .children(self.auth.accounts.iter().enumerate().map(|(i, acct)| {
                                 let a_def = acct.clone();
@@ -2985,13 +2829,13 @@ impl HyperGitView {
                                             .flex()
                                             .flex_col()
                                             .gap(px(3.0))
-                                            .child(div().text_size(px(12.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(format!("@{acct}")))
+                                            .child(div().text_size(p.fs(12.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(format!("@{acct}")))
                                             .child(
                                                 div()
                                                     .flex()
                                                     .gap(px(4.0))
-                                                    .when(is_def, |el| el.child(div().px(px(5.0)).rounded(px(5.0)).bg(p.accent_soft).text_color(p.accent).text_size(px(9.0)).font_weight(FontWeight::BOLD).child("DEFAULT")))
-                                                    .when(is_loc, |el| el.child(div().px(px(5.0)).rounded(px(5.0)).bg(p.warn_bg).text_color(p.warn).text_size(px(9.0)).font_weight(FontWeight::BOLD).child("THIS REPO"))),
+                                                    .when(is_def, |el| el.child(div().px(px(5.0)).rounded(px(5.0)).bg(p.accent_soft).text_color(p.accent).text_size(p.fs(9.0)).font_weight(FontWeight::BOLD).child("DEFAULT")))
+                                                    .when(is_loc, |el| el.child(div().px(px(5.0)).rounded(px(5.0)).bg(p.warn_bg).text_color(p.warn).text_size(p.fs(9.0)).font_weight(FontWeight::BOLD).child("THIS REPO"))),
                                             ),
                                     )
                                     .child(
@@ -3034,7 +2878,7 @@ impl HyperGitView {
                                             .items_center()
                                             .gap(px(5.0))
                                             .child(vec_icon(IconName::KeyRound, 11.5, p.text_muted))
-                                            .child(div().text_size(px(10.5)).text_color(p.text_muted).child("Or save a Personal Access Token directly into Vault")),
+                                            .child(div().text_size(p.fs(10.5)).text_color(p.text_muted).child("Or save a Personal Access Token directly into Vault")),
                                     )
                                     .child(div().rounded(px(9.0)).border_1().border_color(p.border).bg(p.input_bg).child(Input::new(&self.pat_user_input).appearance(false)))
                                     .child(div().rounded(px(9.0)).border_1().border_color(p.border).bg(p.input_bg).child(Input::new(&self.pat_token_input).appearance(false)))
@@ -3066,14 +2910,14 @@ impl HyperGitView {
                                             .items_center()
                                             .gap(px(6.0))
                                             .child(vec_icon(IconName::Globe, 13.5, p.accent))
-                                            .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Remote Connection")),
+                                            .child(div().text_size(p.fs(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Remote Connection")),
                                     )
                                     .child(self.chip_btn("test-remote", Some(IconName::Check), "Test Auth", true, false, cx.listener(|this, _, _, cx| {
                                         let r = this.repo_root.clone();
                                         this.run_git_op(cx, move || auth::test_remote(&r), false, false);
                                     }))),
                             )
-                            .child(div().p(px(7.0)).rounded(px(9.0)).bg(p.input_bg).text_size(px(10.6)).text_color(p.text_dim).truncate().child(if origin_url.is_empty() { "No origin remote configured".into() } else { origin_url.clone() }))
+                            .child(div().p(px(7.0)).rounded(px(9.0)).bg(p.input_bg).text_size(p.fs(10.6)).text_color(p.text_dim).truncate().child(if origin_url.is_empty() { "No origin remote configured".into() } else { origin_url.clone() }))
                             .when(origin_url.is_empty() && !self.repo_root.is_empty(), |el| {
                                 let r_pub = self.repo_root.clone();
                                 el.child(self.primary_btn("acct-publish-wizard", Some(IconName::CloudUpload), "Guided Publish / Link to GitHub", cx.listener(move |this, _, _, cx| {
@@ -3104,7 +2948,7 @@ impl HyperGitView {
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .child(div().text_size(px(10.5)).text_color(p.text_muted).child(format!("SSH: {}", self.auth.ssh_keys.join(", "))))
+                                        .child(div().text_size(p.fs(10.5)).text_color(p.text_muted).child(format!("SSH: {}", self.auth.ssh_keys.join(", "))))
                                         .child(self.chip_btn("test-ssh", None, "Test SSH", false, false, cx.listener(|this, _, _, cx| {
                                             this.run_git_op(cx, auth::test_ssh, false, false);
                                         }))),
@@ -3127,7 +2971,7 @@ impl HyperGitView {
                                     .items_center()
                                     .gap(px(6.0))
                                     .child(vec_icon(IconName::User, 13.5, p.accent))
-                                    .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Commit Identity")),
+                                    .child(div().text_size(p.fs(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Commit Identity")),
                             )
                             .child(div().rounded(px(9.0)).border_1().border_color(p.border).bg(p.input_bg).child(Input::new(&self.id_name_input).appearance(false)))
                             .child(div().rounded(px(9.0)).border_1().border_color(p.border).bg(p.input_bg).child(Input::new(&self.id_email_input).appearance(false)))
@@ -3188,8 +3032,8 @@ impl HyperGitView {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .child(div().text_size(px(11.8)).text_color(p.text).child(label))
-                    .when_some(sub, |el, s| el.child(div().text_size(px(10.0)).text_color(p.text_muted).child(s))),
+                    .child(div().text_size(p.fs(11.8)).text_color(p.text).child(label))
+                    .when_some(sub, |el, s| el.child(div().text_size(p.fs(10.0)).text_color(p.text_muted).child(s))),
             )
             .child(
                 div()
@@ -3240,9 +3084,6 @@ impl HyperGitView {
         let t_untr = self.rig.sample_toggle("set-untr", self.cfg.show_untracked, preset, now);
         let t_conf = self.rig.sample_toggle("set-conf", self.cfg.confirm_discard, preset, now);
         let t_up = self.rig.sample_toggle("set-up", self.cfg.default_push_set_upstream, preset, now);
-        let t_upd_check = self.rig.sample_toggle("set-upd-check", self.cfg.auto_check_updates, preset, now);
-        let t_upd_auto = self.rig.sample_toggle("set-upd-auto", self.cfg.auto_install_updates, preset, now);
-        let t_upd_beta = self.rig.sample_toggle("set-upd-beta", self.cfg.beta_updates, preset, now);
 
         let p = self.palette.clone();
         // Exact inner track width inside 414px panel -> 12px pane pad -> 11px card pad -> 1px border = 366px
@@ -3267,7 +3108,9 @@ impl HyperGitView {
                     // ---- APPEARANCE & THEMES CARD ----
                     .child({
                         let syncing_rf = self.cfg.sync_rustyfiles_theme && p.rf_found;
-                        let sync_label = if syncing_rf {
+                        let sync_label = if p.look_active && self.cfg.sync_rustyfiles_theme {
+                            format!("{} · {}%", p.active_theme_label, (p.text_scale * 100.0).round() as i32)
+                        } else if syncing_rf {
                             format!("Synced · {} · {}", p.active_theme_label, p.active_surface_label)
                         } else if !p.rf_found {
                             format!("Standalone · {} · {}", p.active_theme_label, p.active_surface_label)
@@ -3325,7 +3168,7 @@ impl HyperGitView {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.6))
+                                        .text_size(p.fs(10.6))
                                         .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                                         .text_color(if active { p.accent } else { p.text })
                                         .child(th.label.clone()),
@@ -3390,7 +3233,7 @@ impl HyperGitView {
                                             .items_center()
                                             .gap(px(6.0))
                                             .child(vec_icon(IconName::Palette, 14.0, p.accent))
-                                            .child(div().text_size(px(12.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Appearance & Themes")),
+                                            .child(div().text_size(p.fs(12.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Appearance & Themes")),
                                     )
                                     .child(self.chip_btn("sync-theme-now", Some(IconName::RefreshCw), "Refresh", true, false, cx.listener(|this, _, window, cx| {
                                         this.reload_theme_now(Some(window), cx);
@@ -3415,10 +3258,10 @@ impl HyperGitView {
                                             .items_center()
                                             .gap(px(8.0))
                                             .child(div().w(px(12.0)).h(px(12.0)).rounded(px(99.0)).bg(p.accent).border_1().border_color(p.border_strong))
-                                            .child(div().text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(sync_label)),
+                                            .child(div().text_size(p.fs(11.0)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(sync_label)),
                                     )
                                     .when(p.rf_found && !p.rf_font.is_empty(), |el| {
-                                        el.child(div().text_size(px(9.8)).text_color(p.text_muted).child(p.rf_font.clone()))
+                                        el.child(div().text_size(p.fs(9.8)).text_color(p.text_muted).child(p.rf_font.clone()))
                                     }),
                             )
                             .child(self.setting_toggle(
@@ -3480,65 +3323,75 @@ impl HyperGitView {
                                     cx.notify();
                                 }),
                             ))
-                            // Universal Spring-Sliding SURFACE STYLE Control!
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .pt(px(2.0))
-                                    .child(div().text_size(px(10.0)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("SURFACE STYLE"))
-                                    .child(
-                                        div()
-                                            .relative()
-                                            .w(px(seg_w))
-                                            .h(px(30.0))
-                                            .rounded(px(10.0))
-                                            .bg(p.input_bg)
-                                            .border_1()
-                                            .border_color(p.border)
-                                            .flex()
-                                            .items_center()
-                                            .child(render_lens_pill(&p, surf_x.clamp(0.0, 4.0) * surf_slot_w, surf_slot_w, surf_vel))
-                                            .children([
-                                                (0usize, "liquid", "Liquid"),
-                                                (1usize, "obsidian", "Obsidian"),
-                                                (2usize, "tinted", "Tint"),
-                                                (3usize, "solid", "Solid"),
-                                                (4usize, "oled", "OLED"),
-                                            ].into_iter().map(|(ix, val, lbl)| {
-                                                let active = cur_surface == val;
-                                                let prox = (1.0 - (surf_x - ix as f32).abs()).clamp(0.0, 1.0);
-                                                div()
-                                                    .id(ElementId::Name(format!("surf-{val}").into()))
-                                                    .w(px(surf_slot_w))
-                                                    .h_full()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .text_size(px(if is_liq { 10.0 + 0.85 * prox } else { 10.2 }))
-                                                    .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                                    .text_color(if active { if is_liq { p.text } else { p.accent } } else { p.text_dim })
-                                                    .cursor_pointer()
-                                                    .hover(|s| if active { s } else { s.text_color(p.text) })
-                                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                                        this.cfg.glass_style = val.into();
-                                                        config::save(&this.cfg);
-                                                        this.rig.set_surface_idx(ix, this.motion_preset());
-                                                        if val == "oled" {
-                                                            this.rig.set_mode_idx(0, this.motion_preset());
-                                                        } else {
-                                                            let mi = if this.cfg.theme_override != "light" { 0 } else { 1 };
-                                                            this.rig.set_mode_idx(mi, this.motion_preset());
-                                                        }
-                                                        this.reload_theme_now(Some(window), cx);
-                                                    }))
-                                                    .child(lbl)
-                                            })),
-                                    ),
-                            )
+                            // Universal Spring-Sliding SURFACE STYLE Control (disabled while following rustyfiles look.json)!
+                            .when(show_manual_pickers, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .pt(px(2.0))
+                                        .child(div().text_size(p.fs(10.0)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("SURFACE STYLE"))
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .w(px(seg_w))
+                                                .h(px(30.0))
+                                                .rounded(px(10.0))
+                                                .bg(p.input_bg)
+                                                .border_1()
+                                                .border_color(p.border)
+                                                .flex()
+                                                .items_center()
+                                                .child(render_lens_pill(&p, surf_x.clamp(0.0, 4.0) * surf_slot_w, surf_slot_w, surf_vel))
+                                                .children([
+                                                    (0usize, "liquid", "Liquid"),
+                                                    (1usize, "obsidian", "Obsidian"),
+                                                    (2usize, "tinted", "Tint"),
+                                                    (3usize, "solid", "Solid"),
+                                                    (4usize, "oled", "OLED"),
+                                                ].into_iter().map(|(ix, val, lbl)| {
+                                                    let active = cur_surface == val;
+                                                    let prox = (1.0 - (surf_x - ix as f32).abs()).clamp(0.0, 1.0);
+                                                    div()
+                                                        .id(ElementId::Name(format!("surf-{val}").into()))
+                                                        .w(px(surf_slot_w))
+                                                        .h_full()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(if is_liq { 10.0 + 0.85 * prox } else { 10.2 }))
+                                                        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                                        .text_color(if active { if is_liq { p.text } else { p.accent } } else { p.text_dim })
+                                                        .cursor_pointer()
+                                                        .hover(|s| if active { s } else { s.text_color(p.text) })
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            this.cfg.glass_style = val.into();
+                                                            config::save(&this.cfg);
+                                                            this.rig.set_surface_idx(ix, this.motion_preset());
+                                                            if val == "oled" {
+                                                                this.rig.set_mode_idx(0, this.motion_preset());
+                                                            } else {
+                                                                let mi = if this.cfg.theme_override != "light" { 0 } else { 1 };
+                                                                this.rig.set_mode_idx(mi, this.motion_preset());
+                                                            }
+                                                            this.reload_theme_now(Some(window), cx);
+                                                        }))
+                                                        .child(lbl)
+                                                })),
+                                        ),
+                                )
+                            })
+                            .when(!show_manual_pickers, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(p.fs(9.8))
+                                        .text_color(p.text_muted)
+                                        .child("Following rustyfiles look.json. Turn off Sync with RustyFiles to override locally."),
+                                )
+                            })
                             // Liquid Glass Magnifier Sliders (live opacity + watery refraction sheen!)
-                            .when(cur_surface == "liquid", |el| {
+                            .when(show_manual_pickers && cur_surface == "liquid", |el| {
                                 el.child(
                                     div()
                                         .p(px(9.0))
@@ -3560,7 +3413,7 @@ impl HyperGitView {
                                                         .flex()
                                                         .items_center()
                                                         .justify_between()
-                                                        .text_size(px(10.0))
+                                                        .text_size(p.fs(10.0))
                                                         .child(div().font_weight(FontWeight::MEDIUM).text_color(p.text_dim).child("Glass Opacity"))
                                                         .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.accent).child(format!("{}%", (op_val * 100.0).round() as i32))),
                                                 )
@@ -3595,7 +3448,7 @@ impl HyperGitView {
                                                         .flex()
                                                         .items_center()
                                                         .justify_between()
-                                                        .text_size(px(10.0))
+                                                        .text_size(p.fs(10.0))
                                                         .child(div().font_weight(FontWeight::MEDIUM).text_color(p.text_dim).child("Refraction Sheen"))
                                                         .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.accent).child(format!("{}%", (sh_val * 100.0).round() as i32))),
                                                 )
@@ -3635,9 +3488,9 @@ impl HyperGitView {
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
-                                                .child(div().text_size(px(10.0)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("MODE"))
+                                                .child(div().text_size(p.fs(10.0)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("MODE"))
                                                 .when(oled_lock, |row| {
-                                                    row.child(div().text_size(px(9.6)).text_color(p.text_muted).child("Dark only in OLED"))
+                                                    row.child(div().text_size(p.fs(9.6)).text_color(p.text_muted).child("Dark only in OLED"))
                                                 }),
                                         )
                                         .child(
@@ -3667,7 +3520,7 @@ impl HyperGitView {
                                                         .items_center()
                                                         .justify_center()
                                                         .gap(px(4.5))
-                                                        .text_size(px(11.0))
+                                                        .text_size(p.fs(11.0))
                                                         .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                                                         .text_color(if active { if is_liq { p.text } else { p.accent } } else { p.text_dim })
                                                         .when(!disabled, |d| d.cursor_pointer().hover(|s| if active { s } else { s.text_color(p.text) }))
@@ -3703,7 +3556,7 @@ impl HyperGitView {
                                             .flex()
                                             .items_center()
                                             .justify_between()
-                                            .child(div().text_size(px(10.0)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("THEMES"))
+                                            .child(div().text_size(p.fs(10.0)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("THEMES"))
                                             .child(
                                                 div()
                                                     .flex()
@@ -3761,7 +3614,7 @@ impl HyperGitView {
                                                                 .items_center()
                                                                 .gap(px(6.0))
                                                                 .child(vec_icon(IconName::Paintbrush, 12.5, p.accent))
-                                                                .child(div().text_size(px(11.3)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Custom Theme Studio")),
+                                                                .child(div().text_size(p.fs(11.3)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Custom Theme Studio")),
                                                         )
                                                         .child(self.chip_btn("harm-theme", Some(IconName::WandSparkles), "Harmonize", false, false, cx.listener(|this, _, _, cx| {
                                                             this.theme_draft = CustomThemeDraft::harmonize(this.theme_draft.accent, this.theme_draft.window_bg);
@@ -3799,7 +3652,7 @@ impl HyperGitView {
                                                                     cx.notify();
                                                                 }))
                                                                 .child(div().w(px(10.0)).h(px(10.0)).rounded(px(99.0)).bg(rgb(col)).border_1().border_color(p.border_strong))
-                                                                .child(div().text_size(px(10.0)).font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }).text_color(if active { p.text } else { p.text_dim }).child(lbl))
+                                                                .child(div().text_size(p.fs(10.0)).font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }).text_color(if active { p.text } else { p.text_dim }).child(lbl))
                                                         })),
                                                 )
                                                 // Visual HSV Color Picker
@@ -3813,7 +3666,7 @@ impl HyperGitView {
                                                                 .flex()
                                                                 .items_center()
                                                                 .justify_between()
-                                                                .text_size(px(9.8))
+                                                                .text_size(p.fs(9.8))
                                                                 .child(div().text_color(p.text_muted).child("VISUAL COLOR PICKER"))
                                                                 .child(
                                                                     div()
@@ -3973,7 +3826,7 @@ impl HyperGitView {
                                                                         .items_center()
                                                                         .gap(px(6.0))
                                                                         .child(div().w(px(9.0)).h(px(9.0)).rounded(px(99.0)).bg(rgb(draft.accent)))
-                                                                        .child(div().text_size(px(10.4)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(draft.text)).child("Live 6-Token Preview")),
+                                                                        .child(div().text_size(p.fs(10.4)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(draft.text)).child("Live 6-Token Preview")),
                                                                 )
                                                                 .child(
                                                                     div()
@@ -3981,7 +3834,7 @@ impl HyperGitView {
                                                                         .py(px(2.5))
                                                                         .rounded(px(6.0))
                                                                         .bg(rgb(draft.accent))
-                                                                        .text_size(px(9.5))
+                                                                        .text_size(p.fs(9.5))
                                                                         .font_weight(FontWeight::BOLD)
                                                                         .text_color(if (((draft.accent >> 16) & 0xFF) as f32 * 0.299 + ((draft.accent >> 8) & 0xFF) as f32 * 0.587 + (draft.accent & 0xFF) as f32 * 0.114) > 138.0 { rgb(0x09090B) } else { rgb(0xFFFFFF) })
                                                                         .child("Commit"),
@@ -3993,7 +3846,7 @@ impl HyperGitView {
                                                                 .items_center()
                                                                 .justify_between()
                                                                 .gap(px(6.0))
-                                                                .child(div().flex_1().px(px(7.0)).py(px(4.5)).rounded(px(6.0)).bg(rgb(draft.input_bg)).border_1().border_color(rgb(draft.border)).text_size(px(9.8)).text_color(rgb(draft.text)).child("Input field"))
+                                                                .child(div().flex_1().px(px(7.0)).py(px(4.5)).rounded(px(6.0)).bg(rgb(draft.input_bg)).border_1().border_color(rgb(draft.border)).text_size(p.fs(9.8)).text_color(rgb(draft.text)).child("Input field"))
                                                                 .child(self.primary_btn("save-custom-theme", Some(IconName::Check), "Save & Apply", cx.listener(|this, _, window, cx| {
                                                                     let nm = this.theme_name_input.read(cx).value().to_string();
                                                                     match theme::save_custom_theme_full(&nm, &this.theme_draft) {
@@ -4022,7 +3875,7 @@ impl HyperGitView {
                                             .children(builtin_list.into_iter().enumerate().map(|(i, th)| render_swatch_chip(self, format!("bi-th-{i}"), th, false, cx))),
                                     )
                                     .when(!custom_list.is_empty(), |el| {
-                                        el.child(div().text_size(px(9.4)).text_color(p.text_muted).child("CUSTOM"))
+                                        el.child(div().text_size(p.fs(9.4)).text_color(p.text_muted).child("CUSTOM"))
                                             .child(
                                                 div()
                                                     .flex()
@@ -4032,7 +3885,7 @@ impl HyperGitView {
                                             )
                                     })
                                     .when(!rf_list.is_empty(), |el| {
-                                        el.child(div().text_size(px(9.4)).text_color(p.text_muted).child("RUSTYFILES PACKS"))
+                                        el.child(div().text_size(p.fs(9.4)).text_color(p.text_muted).child("RUSTYFILES PACKS"))
                                             .child(
                                                 div()
                                                     .flex()
@@ -4061,7 +3914,7 @@ impl HyperGitView {
                                     .items_center()
                                     .gap(px(6.0))
                                     .child(vec_icon(IconName::Sparkles, 13.5, p.accent))
-                                    .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Animation Feel")),
+                                    .child(div().text_size(p.fs(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Animation Feel")),
                             )
                             .child(
                                 div()
@@ -4088,7 +3941,7 @@ impl HyperGitView {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_size(px(10.8))
+                                            .text_size(p.fs(10.8))
                                             .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                                             .text_color(if active { if is_liq { p.text } else { p.accent } } else { p.text_dim })
                                             .cursor_pointer()
@@ -4123,7 +3976,7 @@ impl HyperGitView {
                                     .gap(px(6.0))
                                     .mb(px(4.0))
                                     .child(vec_icon(IconName::SlidersHorizontal, 13.5, p.accent))
-                                    .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Behavior")),
+                                    .child(div().text_size(p.fs(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Behavior")),
                             )
                             .child(self.setting_toggle("set-rf", "Follow active RustyFiles folder", None, self.cfg.track_rustyfiles, t_rf, cx.listener(|this, _, _, cx| {
                                 this.cfg.track_rustyfiles = !this.cfg.track_rustyfiles;
@@ -4225,7 +4078,7 @@ impl HyperGitView {
                                     .mt(px(4.0))
                                     .border_t_1()
                                     .border_color(p.border)
-                                    .child(div().text_size(px(10.3)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("ISLAND POSITION"))
+                                    .child(div().text_size(p.fs(10.3)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("ISLAND POSITION"))
                                     .child(
                                         div()
                                             .relative()
@@ -4253,7 +4106,7 @@ impl HyperGitView {
                                                     .items_center()
                                                     .justify_center()
                                                     .gap(px(3.5))
-                                                    .text_size(px(10.8))
+                                                    .text_size(p.fs(10.8))
                                                     .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                                                     .text_color(if active { if is_liq { p.text } else { p.accent } } else { p.text_dim })
                                                     .cursor_pointer()
@@ -4265,167 +4118,8 @@ impl HyperGitView {
                                                     .child(lbl)
                                             })),
                                     )
-                                    .child(div().text_size(px(10.0)).text_color(p.text_muted).child("Tip: drag the pill/circle or header grip anywhere to snap or float.")),
+                                    .child(div().text_size(p.fs(10.0)).text_color(p.text_muted).child("Tip: drag the pill/circle or header grip anywhere to snap or float.")),
                             )
-                    })
-                    // ---- UPDATES CARD ----
-                    .child({
-                        let upd_avail = self.update_available.clone();
-                        let checking = self.update_checking;
-                        let installing = self.update_installing;
-                        let status_txt = self.update_status_text.clone();
-                        div()
-                            .p(px(11.0))
-                            .rounded(px(14.0))
-                            .bg(p.surface)
-                            .border_1()
-                            .border_color(if upd_avail.is_some() { p.accent_border } else { p.border })
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(vec_icon(IconName::RefreshCw, 13.5, p.accent))
-                                            .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("Updates"))
-                                            .child(
-                                                div()
-                                                    .px(px(5.5))
-                                                    .py(px(1.0))
-                                                    .rounded(px(5.0))
-                                                    .bg(p.accent_soft)
-                                                    .text_color(p.accent)
-                                                    .text_size(px(9.4))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .child(format!("v{}", updater::CURRENT_VERSION)),
-                                            ),
-                                    )
-                                    .child(self.chip_btn(
-                                        "btn-check-updates",
-                                        Some(IconName::RefreshCw),
-                                        if checking { "Checking…" } else { "Check Now" },
-                                        true,
-                                        false,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.trigger_update_check(false, cx);
-                                        }),
-                                    )),
-                            )
-                            .child(div().text_size(px(10.3)).text_color(p.text_muted).child(status_txt))
-                            .when_some(upd_avail, |card, info| {
-                                let notes_url = info.notes_url.clone();
-                                let ver_lbl = info.version.clone();
-                                let is_pre = info.prerelease;
-                                card.child(
-                                    div()
-                                        .p(px(8.5))
-                                        .rounded(px(10.0))
-                                        .bg(p.accent_soft)
-                                        .border_1()
-                                        .border_color(p.accent_border)
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.0))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(p.text)
-                                                        .child(format!("v{ver_lbl} ready")),
-                                                )
-                                                .when(is_pre, |b| {
-                                                    b.child(
-                                                        div()
-                                                            .px(px(4.5))
-                                                            .py(px(0.5))
-                                                            .rounded(px(4.0))
-                                                            .bg(p.warn_bg)
-                                                            .text_color(p.warn)
-                                                            .text_size(px(8.8))
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .child("BETA"),
-                                                    )
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(4.0))
-                                                .child(self.chip_btn(
-                                                    "btn-upd-notes",
-                                                    Some(IconName::ExternalLink),
-                                                    "Notes",
-                                                    false,
-                                                    false,
-                                                    move |_, _, _| {
-                                                        platform::open_url(&notes_url);
-                                                    },
-                                                ))
-                                                .child(self.primary_btn(
-                                                    "btn-upd-install",
-                                                    Some(IconName::ArrowDown),
-                                                    if installing { "Updating…" } else { "Install & Restart" },
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.trigger_update_install(cx);
-                                                    }),
-                                                )),
-                                        ),
-                                )
-                            })
-                            .child(self.setting_toggle(
-                                "set-upd-check",
-                                "Check for updates automatically",
-                                Some("Check GitHub Releases on launch"),
-                                self.cfg.auto_check_updates,
-                                t_upd_check,
-                                cx.listener(|this, _, _, cx| {
-                                    this.cfg.auto_check_updates = !this.cfg.auto_check_updates;
-                                    config::save(&this.cfg);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(self.setting_toggle(
-                                "set-upd-auto",
-                                "Auto-install updates",
-                                Some("Verify SHA-256 & restart without losing settings"),
-                                self.cfg.auto_install_updates,
-                                t_upd_auto,
-                                cx.listener(|this, _, _, cx| {
-                                    this.cfg.auto_install_updates = !this.cfg.auto_install_updates;
-                                    config::save(&this.cfg);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(self.setting_toggle(
-                                "set-upd-beta",
-                                "Include beta releases",
-                                Some("Receive pre-release builds early"),
-                                self.cfg.beta_updates,
-                                t_upd_beta,
-                                cx.listener(|this, _, _, cx| {
-                                    this.cfg.beta_updates = !this.cfg.beta_updates;
-                                    config::save(&this.cfg);
-                                    if this.cfg.auto_check_updates {
-                                        this.trigger_update_check(false, cx);
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
                     })
                     // ---- FOOTER / QUIT ----
                     .child(
@@ -4443,10 +4137,10 @@ impl HyperGitView {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("HyperGit Native GPUI"))
-                                    .child(div().text_size(px(10.5)).text_color(p.text_muted).child(format!("v{} · DX11 · 240Hz", updater::CURRENT_VERSION))),
+                                    .child(div().text_size(p.fs(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("HyperGit"))
+                                    .child(div().text_size(p.fs(10.5)).text_color(p.text_muted).child(format!("v{}", config::CURRENT_VERSION))),
                             )
-                            .child(div().text_size(px(10.8)).text_color(p.text_dim).child("Toggle anytime with Ctrl+Alt+G. Rendered natively on rf-gpui DirectX 11."))
+                            .child(div().text_size(p.fs(10.8)).text_color(p.text_dim).child("Updates are managed by rustyfiles (Settings › Add-ons). Toggle anytime with Ctrl+Alt+G."))
                             .child(
                                 div()
                                     .flex()
@@ -4609,7 +4303,7 @@ impl HyperGitView {
                                             .flex()
                                             .items_center()
                                             .gap(px(6.0))
-                                            .child(div().text_size(px(13.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).truncate().child(repo_title))
+                                            .child(div().text_size(p.fs(13.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).truncate().child(repo_title))
                                             .child(
                                                 div()
                                                     .px(px(5.5))
@@ -4617,12 +4311,12 @@ impl HyperGitView {
                                                     .rounded(px(5.0))
                                                     .bg(if is_locked { p.warn_bg } else { p.accent_soft })
                                                     .text_color(if is_locked { p.warn } else { p.accent })
-                                                    .text_size(px(9.0))
+                                                    .text_size(p.fs(9.0))
                                                     .font_weight(FontWeight::BOLD)
                                                     .child(if is_locked { "PIN" } else { "RF" }),
                                             ),
                                     )
-                                    .child(div().text_size(px(10.2)).text_color(p.text_muted).truncate().child(display_path(&repo_sub))),
+                                    .child(div().text_size(p.fs(10.2)).text_color(p.text_muted).truncate().child(display_path(&repo_sub))),
                             )
                             .child(vec_icon(IconName::ChevronDown, 13.5, p.text_muted)),
                     )
@@ -4748,8 +4442,8 @@ impl HyperGitView {
                                     cx.notify();
                                 }))
                                 .child(vec_icon(IconName::GitBranch, 12.5, p.accent))
-                                .child(div().text_size(px(11.6)).font_weight(FontWeight::MEDIUM).text_color(p.text).truncate().child(branch))
-                                .when(!ab.is_empty(), |b| b.child(div().px(px(5.0)).rounded(px(99.0)).bg(p.accent_soft).text_size(px(10.0)).text_color(p.accent).child(ab))),
+                                .child(div().text_size(p.fs(11.6)).font_weight(FontWeight::MEDIUM).text_color(p.text).truncate().child(branch))
+                                .when(!ab.is_empty(), |b| b.child(div().px(px(5.0)).rounded(px(99.0)).bg(p.accent_soft).text_size(p.fs(10.0)).text_color(p.accent).child(ab))),
                         )
                         .child(
                             div()
@@ -4836,16 +4530,13 @@ impl HyperGitView {
                                                 .rounded(px(99.0))
                                                 .bg(p.accent)
                                                 .text_color(p.accent_fg)
-                                                .text_size(px(9.4))
+                                                .text_size(p.fs(9.4))
                                                 .font_weight(FontWeight::BOLD)
                                                 .child(if total_changes > 99 { "99+".into() } else { total_changes.to_string() }),
                                         )
                                     })
                                     .when(tb == Tab::Accounts && auth_warn, |el| {
                                         el.child(div().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(p.warn))
-                                    })
-                                    .when(tb == Tab::Settings && self.update_available.is_some(), |el| {
-                                        el.child(div().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(p.accent))
                                     })
                             })),
                     ),
@@ -4987,7 +4678,7 @@ impl HyperGitView {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(5.0))
-                                .child(div().text_size(px(11.4)).font_weight(FontWeight::BOLD).text_color(p.text_dim).child("Repositories"))
+                                .child(div().text_size(p.fs(11.4)).font_weight(FontWeight::BOLD).text_color(p.text_dim).child("Repositories"))
                                 .child(
                                     div()
                                         .flex()
@@ -5061,7 +4752,7 @@ impl HyperGitView {
                                         .bg(if is_act { p.accent_soft } else { p.input_bg })
                                         .border_1()
                                         .border_color(if is_act { p.accent_border } else { p.border })
-                                        .text_size(px(9.8))
+                                        .text_size(p.fs(9.8))
                                         .font_weight(if is_act { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                                         .text_color(if is_act { p.accent } else { p.text_dim })
                                         .cursor_pointer()
@@ -5088,7 +4779,7 @@ impl HyperGitView {
                                             .py(px(14.0))
                                             .flex()
                                             .justify_center()
-                                            .text_size(px(11.0))
+                                            .text_size(p.fs(11.0))
                                             .text_color(p.text_muted)
                                             .child("No matching repositories"),
                                     )
@@ -5147,7 +4838,7 @@ impl HyperGitView {
                                                 .flex_col()
                                                 .child(
                                                     div()
-                                                        .text_size(px(11.8))
+                                                        .text_size(p.fs(11.8))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(if active { p.accent } else { p.text })
                                                         .truncate()
@@ -5155,7 +4846,7 @@ impl HyperGitView {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(9.8))
+                                                        .text_size(p.fs(9.8))
                                                         .text_color(p.text_muted)
                                                         .truncate()
                                                         .child(display_path(&rpath)),
@@ -5171,7 +4862,7 @@ impl HyperGitView {
                                                 .bg(if has_grp { p.accent_soft } else { p.input_bg })
                                                 .border_1()
                                                 .border_color(if has_grp { p.accent_border } else { p.border })
-                                                .text_size(px(9.2))
+                                                .text_size(p.fs(9.2))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(if has_grp { p.accent } else { p.text_muted })
                                                 .cursor_pointer()
@@ -5250,7 +4941,7 @@ impl HyperGitView {
                                     cx.notify();
                                 }))
                                 .child(vec_icon(IconName::GitBranch, 12.0, if cur { p.accent } else { p.text_muted }))
-                                .child(div().text_size(px(12.0)).text_color(if cur { p.accent } else { p.text }).child(b.name.clone()))
+                                .child(div().text_size(p.fs(12.0)).text_color(if cur { p.accent } else { p.text }).child(b.name.clone()))
                         })),
                 )
             })
@@ -5284,7 +4975,7 @@ impl HyperGitView {
                                 .child(self.icon_btn("diff-back", IconName::ChevronLeft, p.text, false, cx.listener(|this, _, _, cx| {
                                     this.close_diff(cx);
                                 })))
-                                .child(div().flex_1().min_w_0().truncate().text_size(px(12.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(d.path.clone()))
+                                .child(div().flex_1().min_w_0().truncate().text_size(p.fs(12.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(d.path.clone()))
                                 .child(self.chip_btn("diff-toggle-stage", Some(if d.staged { IconName::Minus } else { IconName::Plus }), if d.staged { "Unstage" } else { "Stage" }, true, false, cx.listener(move |this, _, _, cx| {
                                     let (r, fp) = (this.repo_root.clone(), d_path.clone());
                                     this.close_diff(cx);
@@ -5316,7 +5007,7 @@ impl HyperGitView {
                                         .py(px(1.5))
                                         .bg(bg)
                                         .text_color(fg)
-                                        .text_size(px(11.0))
+                                        .text_size(p.fs(11.0))
                                         .child(if ln.is_empty() { " ".to_string() } else { ln.clone() })
                                 })),
                         ),
@@ -5341,7 +5032,7 @@ impl HyperGitView {
                         .items_center()
                         .justify_between()
                         .gap(px(8.0))
-                        .child(div().flex_1().text_size(px(11.2)).text_color(p.text).child(msg.clone()))
+                        .child(div().flex_1().text_size(p.fs(11.2)).text_color(p.text).child(msg.clone()))
                         .child(
                             div()
                                 .flex()
@@ -5467,9 +5158,9 @@ impl HyperGitView {
                                                         .flex()
                                                         .flex_col()
                                                         .gap(px(1.5))
-                                                        .child(div().text_size(px(11.8)).font_weight(FontWeight::SEMIBOLD).text_color(if is_error { p.danger } else { p.text }).truncate().child(toast.title.clone()))
+                                                        .child(div().text_size(p.fs(11.8)).font_weight(FontWeight::SEMIBOLD).text_color(if is_error { p.danger } else { p.text }).truncate().child(toast.title.clone()))
                                                         .when(!toast.subtitle.is_empty(), |col| {
-                                                            col.child(div().text_size(px(10.3)).text_color(p.text_dim).truncate().child(toast.subtitle.clone()))
+                                                            col.child(div().text_size(p.fs(10.3)).text_color(p.text_dim).truncate().child(toast.subtitle.clone()))
                                                         }),
                                                 ),
                                         )
@@ -5658,6 +5349,15 @@ impl Render for HyperGitView {
 
         // ---- DRAGGING MODE: Compact Magnetic Orb with Live Edge-Snap Indicator ----
         if self.dragging {
+            let _ = platform::sync_glass(
+                self.hwnd,
+                p.material,
+                p.dark,
+                p.glass_params,
+                Some([0.0, 0.0, 0.0, 0.0]),
+                0.0,
+                false,
+            );
             let snap = self.snap_hint;
             let ring_col = if snap.is_some() { p.accent } else { p.border_strong };
             return root.child(
@@ -5703,7 +5403,7 @@ impl Render for HyperGitView {
                             ))
                             .child(
                                 div()
-                                    .text_size(px(8.5))
+                                    .text_size(p.fs(8.5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(if snap.is_some() { p.accent } else { p.text_muted })
                                     .child(match snap {
@@ -5790,6 +5490,36 @@ impl Render for HyperGitView {
             _ => 0.0,
         };
         let pure_collapsed = notch && w_clamped < 0.24;
+        let sc = window.scale_factor();
+        let glass_active = if matches!(p.material, WindowMaterial::Glass | WindowMaterial::Acrylic) {
+            let shape = if invis_tucked || pure_collapsed {
+                Some([0.0, 0.0, 0.0, 0.0])
+            } else {
+                Some([cap_left * sc, cap_top * sc, cur_w * sc, cur_h * sc])
+            };
+            let want_shadow = !pure_collapsed && !invis_tucked && (w_clamped > 0.25 || dock == DockMode::Float);
+            platform::sync_glass(self.hwnd, p.material, p.dark, p.glass_params, shape, radius * sc, want_shadow)
+        } else {
+            platform::detach_glass(self.hwnd);
+            false
+        };
+        let capsule_bg = if pure_collapsed {
+            rgb(0x000000).into()
+        } else if w_clamped > 0.08 {
+            if matches!(p.material, WindowMaterial::Glass | WindowMaterial::Acrylic) && !glass_active {
+                let mut fb = p.panel_bg;
+                fb.a = fb.a.max(0.88);
+                fb
+            } else {
+                p.panel_bg
+            }
+        } else if matches!(p.material, WindowMaterial::Glass | WindowMaterial::Acrylic) && !glass_active {
+            let mut fb = p.pill_bg;
+            fb.a = fb.a.max(0.90);
+            fb
+        } else {
+            p.pill_bg
+        };
         let pill_border = if pure_collapsed {
             Hsla::from(rgba(0))
         } else if w_clamped < 0.3 && flash_t > 0.1 {
@@ -5809,10 +5539,10 @@ impl Render for HyperGitView {
             .w(px(cur_w))
             .h(px(cur_h))
             .when(invis_tucked, |el| el.opacity(0.0))
-            .bg(if pure_collapsed { rgb(0x000000).into() } else if w_clamped > 0.08 { p.panel_bg } else { p.pill_bg })
+            .bg(capsule_bg)
             .when(!pure_collapsed, |el| el.border_1().border_color(pill_border))
             .overflow_hidden()
-            .when(!pure_collapsed && (w_clamped > 0.25 || dock == DockMode::Float), |el| el.shadow_lg());
+            .when(!pure_collapsed && !glass_active && (w_clamped > 0.25 || dock == DockMode::Float), |el| el.shadow_lg());
 
         // Crisp flush corner rounding matching each dock edge (0px flat edge glued to screen!)
         capsule = match dock {
@@ -5955,7 +5685,7 @@ impl Render for HyperGitView {
                                             .min_w_0()
                                             .child(vec_icon(IconName::GitBranch, if notch { 12.5 } else { 12.5 }, if notch && flash_t > 0.1 { p.ok } else if notch { rgba(0xFFFFFFDF).into() } else { p.accent }))
                                             .when(!notch, |el| {
-                                                el.child(div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).truncate().child(repo_short))
+                                                el.child(div().text_size(p.fs(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).truncate().child(repo_short))
                                             }),
                                     )
                                     .child(
@@ -5971,7 +5701,7 @@ impl Render for HyperGitView {
                                                         .rounded(px(99.0))
                                                         .bg(if notch { rgba(0xFFFFFF22).into() } else { p.accent })
                                                         .text_color(if notch { rgb(0xFFFFFF).into() } else { p.accent_fg })
-                                                        .text_size(px(9.0))
+                                                        .text_size(p.fs(9.0))
                                                         .font_weight(FontWeight::BOLD)
                                                         .child(if total > 99 { "99+".into() } else { total.to_string() }),
                                                 )
@@ -6002,7 +5732,7 @@ impl Render for HyperGitView {
                                                         .rounded(px(99.0))
                                                         .bg(if notch { rgba(0xFFFFFF28).into() } else { p.accent })
                                                         .text_color(if notch { rgb(0xFFFFFF).into() } else { p.accent_fg })
-                                                        .text_size(px(8.5))
+                                                        .text_size(p.fs(8.5))
                                                         .font_weight(FontWeight::BOLD)
                                                         .child(if total > 99 { "99".into() } else { total.to_string() }),
                                                 )
