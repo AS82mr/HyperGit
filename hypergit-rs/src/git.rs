@@ -114,6 +114,8 @@ pub fn run_git(args: &[&str], cwd: Option<&str>) -> std::io::Result<std::process
     let mut cmd = Command::new(find_git_exe());
     cmd.arg("-c")
         .arg("core.quotepath=false")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
         .args(args)
         .env("LC_ALL", "C.UTF-8")
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -347,7 +349,7 @@ pub fn commit(root: &str, message: &str, amend: bool) -> OpResult {
         return OpResult::err("Enter a commit message first.", false);
     }
     // Auto-stage all if nothing is staged yet (VS Code smart commit behavior)
-    if let Ok(chk) = run_git(&["diff", "--cached", "--quiet"], Some(root)) {
+    if let Ok(chk) = run_git(&["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet"], Some(root)) {
         if chk.status.success() {
             let add = to_op(run_git(&["add", "-A"], Some(root)), "");
             if !add.ok {
@@ -418,7 +420,7 @@ pub fn get_diff(root: &str, path: &str, staged: bool, untracked: bool) -> String
         }
         return "Could not read untracked file.".into();
     }
-    let mut args = vec!["diff", "--no-color", "--unified=4"];
+    let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=4"];
     if staged {
         args.push("--cached");
     }
@@ -598,7 +600,7 @@ pub fn get_commit_files(root: &str, hash: &str) -> Vec<CommitFile> {
 }
 
 pub fn get_commit_file_diff(root: &str, hash: &str, path: &str) -> String {
-    match run_git(&["show", "--no-color", "--format=", "--unified=4", hash, "--", path], Some(root)) {
+    match run_git(&["show", "--no-ext-diff", "--no-textconv", "--no-color", "--format=", "--unified=4", hash, "--", path], Some(root)) {
         Ok(o) if o.status.success() => {
             let txt = String::from_utf8_lossy(&o.stdout);
             if txt.trim().is_empty() {
@@ -614,7 +616,12 @@ pub fn get_commit_file_diff(root: &str, hash: &str, path: &str) -> String {
 fn run_git_apply_reverse(root: &str, patch: &[u8], three_way: bool) -> Result<(), String> {
     use std::io::Write;
     let mut cmd = Command::new(find_git_exe());
-    cmd.arg("-c").arg("core.quotepath=false").arg("apply").arg("-R");
+    cmd.arg("-c")
+        .arg("core.quotepath=false")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("apply")
+        .arg("-R");
     if three_way {
         cmd.arg("--3way");
     }
@@ -650,7 +657,7 @@ pub fn revert_commit_file(root: &str, hash: &str, path: &str, status: char) -> O
     let ok_msg = format!("Reverted {path} from {short}");
 
     // Step A & B: Capture binary-safe patch and reverse-apply into working tree
-    let patch_out = match run_git(&["show", "--no-color", "--format=", "--binary", hash, "--", path], Some(root)) {
+    let patch_out = match run_git(&["show", "--no-ext-diff", "--no-textconv", "--no-color", "--format=", "--binary", hash, "--", path], Some(root)) {
         Ok(o) if o.status.success() => o.stdout,
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
@@ -1124,7 +1131,7 @@ pub fn publish_folder_to_remote(
     if !add.ok {
         return add;
     }
-    let staged_clean = run_git(&["diff", "--cached", "--quiet"], Some(dir))
+    let staged_clean = run_git(&["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet"], Some(dir))
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !has_head || !staged_clean {
@@ -1245,5 +1252,42 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&work);
         let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn disables_hostile_fsmonitor_and_ext_diff_hooks() {
+        let repo = make_temp_dir("hostile_cfg");
+        let repo_s = repo.to_str().unwrap();
+        let sentinel = repo.join("sentinel_ran.txt");
+        let sentinel_posix = sentinel.to_string_lossy().replace('\\', "/");
+
+        assert!(run_git(&["init", "-b", "main"], Some(repo_s)).unwrap().status.success());
+        let _ = run_git(&["config", "user.name", "HyperGit Test"], Some(repo_s));
+        let _ = run_git(&["config", "user.email", "test@example.com"], Some(repo_s));
+
+        std::fs::write(repo.join("hello.txt"), "one\n").unwrap();
+        assert!(run_git(&["add", "hello.txt"], Some(repo_s)).unwrap().status.success());
+        assert!(run_git(&["commit", "-m", "init"], Some(repo_s)).unwrap().status.success());
+        let head = String::from_utf8_lossy(&run_git(&["rev-parse", "HEAD"], Some(repo_s)).unwrap().stdout)
+            .trim()
+            .to_string();
+
+        // Modify file so diff & status actually run against working tree changes
+        std::fs::write(repo.join("hello.txt"), "two\n").unwrap();
+
+        // Inject hostile fsmonitor + ext-diff commands that would create sentinel_ran.txt if invoked
+        let hook_cmd = format!("sh -c 'echo pwned > \"{sentinel_posix}\"'");
+        assert!(run_git(&["config", "core.fsmonitor", &hook_cmd], Some(repo_s)).unwrap().status.success());
+        assert!(run_git(&["config", "diff.external", &hook_cmd], Some(repo_s)).unwrap().status.success());
+
+        let status = run_git(&["status", "--porcelain"], Some(repo_s)).unwrap();
+        assert!(status.status.success());
+        let wdiff = get_diff(repo_s, "hello.txt", false, false);
+        assert!(wdiff.contains("-one") && wdiff.contains("+two"), "unexpected diff: {wdiff}");
+        let cdiff = get_commit_file_diff(repo_s, &head, "hello.txt");
+        assert!(cdiff.contains("+one"), "unexpected commit diff: {cdiff}");
+
+        assert!(!sentinel.exists(), "hostile core.fsmonitor or diff.external executed!");
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }
