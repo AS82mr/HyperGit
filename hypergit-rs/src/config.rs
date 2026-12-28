@@ -84,6 +84,10 @@ pub fn sha256_bytes(data: &[u8]) -> String {
     hex
 }
 
+fn default_true_hub() -> bool {
+    true
+}
+
 fn default_saved_groups() -> Vec<String> {
     vec!["Work".into(), "Personal".into(), "OSS".into()]
 }
@@ -135,7 +139,7 @@ pub struct Config {
     pub pure_black_notch: bool,        // Pure #000000 MacBook-style notch with no edges & indicators only
     pub rustyfiles_theme_pick: String, // "builtin:*" | "custom:<folder>" | "rf:<folder>"
     pub theme_override: String,        // "dark" | "light"
-    pub glass_style: String,           // "obsidian" | "liquid" | "tinted" | "solid" | "oled"
+    pub glass_style: String,           // "hyperglass" | "liquid" | "obsidian" | "solid" | "oled"
     pub glass_opacity: f32,            // 0.52..=0.96 (Liquid Glass translucency)
     pub glass_sheen: f32,              // 0.0..=1.0 (Liquid Glass specular refraction sheen)
     pub motion_preset: String,         // "dynamic" | "snappy" | "reduced"
@@ -147,6 +151,8 @@ pub struct Config {
     pub default_push_set_upstream: bool,
     pub show_untracked: bool,
     pub confirm_discard: bool,
+    #[serde(default = "default_true_hub")]
+    pub sync_dcislands_hub: bool,
     pub pre_sync_theme_pick: String,
     pub pre_sync_theme_override: String,
     pub recent_repos: Vec<String>,
@@ -187,6 +193,7 @@ impl Default for Config {
             default_push_set_upstream: true,
             show_untracked: true,
             confirm_discard: true,
+            sync_dcislands_hub: true,
             pre_sync_theme_pick: String::new(),
             pre_sync_theme_override: String::new(),
             recent_repos: Vec::new(),
@@ -278,14 +285,14 @@ fn sanitize_loaded(mut cfg: Config) -> Config {
     if cfg.hover_dwell_ms >= 60 {
         cfg.hover_dwell_ms = 25;
     }
-    // Migrate legacy v0.3–v0.7 surface & theme names to HyperGit's standalone schema
+    // Migrate legacy surface & theme names to HyperGit's current schema
     cfg.glass_style = match cfg.glass_style.trim().to_ascii_lowercase().as_str() {
-        "auto" | "mica" | "micaalt" => "obsidian".into(),
-        "liquid" | "frosted" | "acrylic" => "liquid".into(),
-        "hyperglass" | "glass" | "tint" | "tinted" => "tinted".into(),
-        "oledblack" => "oled".into(),
-        "obsidian" | "solid" | "oled" => cfg.glass_style.trim().to_ascii_lowercase(),
-        _ => "obsidian".into(),
+        "hyperglass" | "glass" => "hyperglass".into(),
+        "liquid" | "frosted" | "acrylic" | "tint" | "tinted" => "liquid".into(),
+        "auto" | "mica" | "micaalt" | "obsidian" => "obsidian".into(),
+        "solid" => "solid".into(),
+        "oled" | "oledblack" => "oled".into(),
+        _ => "liquid".into(),
     };
     cfg.glass_opacity = cfg.glass_opacity.clamp(0.52, 0.96);
     cfg.glass_sheen = cfg.glass_sheen.clamp(0.0, 1.0);

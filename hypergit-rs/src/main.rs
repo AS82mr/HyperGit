@@ -13,6 +13,7 @@ mod auth;
 mod config;
 mod diff_popup;
 mod git;
+mod hub_client;
 mod look;
 mod publish_popup;
 mod spring;

@@ -151,11 +151,11 @@ pub fn pretty_theme_name(folder: &str) -> String {
         .join(" ")
 }
 
-/// HyperGit's own honest, distinct surface finishes (does not pretend to replicate RustyFiles' private GPU backdrop shader).
+/// HyperGit's surface finishes (HyperGlass uses rustyfiles' `rf-glass` backdrop shader).
 pub fn normalize_surface(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().replace(['-', '_', ' '], "").as_str() {
-        "liquid" | "frosted" | "acrylic" => "liquid",
-        "tinted" | "tint" | "glass" | "hyperglass" => "tinted",
+        "hyperglass" | "glass" => "hyperglass",
+        "liquid" | "frosted" | "acrylic" | "tinted" | "tint" => "liquid",
         "solid" => "solid",
         "oled" | "oledblack" => "oled",
         _ => "obsidian",
@@ -164,9 +164,9 @@ pub fn normalize_surface(raw: &str) -> &'static str {
 
 pub fn pretty_surface_name(s: &str) -> &'static str {
     match normalize_surface(s) {
+        "hyperglass" => "HyperGlass",
         "obsidian" => "Obsidian",
         "liquid" => "Liquid",
-        "tinted" => "Tint",
         "solid" => "Solid",
         "oled" => "OLED",
         _ => "Obsidian",
@@ -1015,10 +1015,10 @@ fn palette_from_look(cfg: &Config, lf: &LookFile) -> Palette {
         active_theme_id: "rf:look".into(),
         active_theme_label,
         active_surface: match material {
-            WindowMaterial::Glass => "liquid".into(),
+            WindowMaterial::Glass => "hyperglass".into(),
             WindowMaterial::Solid if is_black => "oled".into(),
             WindowMaterial::Solid => "solid".into(),
-            WindowMaterial::Acrylic => "tinted".into(),
+            WindowMaterial::Acrylic => "liquid".into(),
             WindowMaterial::Mica | WindowMaterial::MicaAlt => "obsidian".into(),
         },
         active_surface_label,
@@ -1116,12 +1116,32 @@ pub fn load_palette_with_look(cfg: &Config, look_file: Option<&LookFile>) -> Pal
     } else {
         normalize_surface(&cfg.glass_style).to_string()
     };
-    let is_liquid = active_surface == "liquid";
-    let is_tinted = active_surface == "tinted";
+    let is_hyperglass = active_surface == "hyperglass";
+    let is_liquid = active_surface == "liquid" || is_hyperglass;
+    let is_tinted = false;
     let is_oled = active_surface == "oled";
     let active_surface_label = pretty_surface_name(&active_surface).to_string();
     let op = cfg.glass_opacity.clamp(0.52, 0.96);
     let sh = cfg.glass_sheen.clamp(0.0, 1.0);
+    let material = if is_hyperglass {
+        WindowMaterial::Glass
+    } else {
+        WindowMaterial::Solid
+    };
+    let glass_params = if is_hyperglass {
+        let frost = (((op - 0.52) / (0.96 - 0.52)) * 80.0 + 15.0).round().clamp(15.0, 95.0) as u32;
+        let tint = (((op - 0.52) / (0.96 - 0.52)) * 50.0 + 20.0).round().clamp(20.0, 70.0) as u32;
+        let refraction = (sh * 85.0 + 15.0).round().clamp(15.0, 100.0) as u32;
+        Some(LookGlass {
+            frost,
+            tint,
+            refraction,
+            saturation: 110,
+            surface: 50,
+        })
+    } else {
+        None
+    };
 
     if is_oled {
         dark = true;
@@ -1192,8 +1212,8 @@ pub fn load_palette_with_look(cfg: &Config, look_file: Option<&LookFile>) -> Pal
 
         let bg_alpha: u8 = match active_surface.as_str() {
             "solid" | "oled" => 0xFF,
+            "hyperglass" => (op * 78.0).round().clamp(36.0, 86.0) as u8,
             "liquid" => (op * 255.0).round().clamp(132.0, 246.0) as u8,
-            "tinted" => 0xEA,
             _ => 0xF6, // obsidian
         };
 
@@ -1209,12 +1229,14 @@ pub fn load_palette_with_look(cfg: &Config, look_file: Option<&LookFile>) -> Pal
         };
         let card_alpha: u8 = match active_surface.as_str() {
             "solid" | "oled" => 0xF2,
+            "hyperglass" => (op * 90.0).round().clamp(44.0, 104.0) as u8,
             "liquid" => ((op * 0.78) * 255.0).round().clamp(96.0, 210.0) as u8,
-            "tinted" => 0xC6,
             _ => 0xCA,
         };
         let input_bg = if is_oled {
             rgba(0xFFFFFF08).into()
+        } else if is_hyperglass {
+            with_alpha(0x060D16, (0x24 as f32 + 0x1E as f32 * op) as u8)
         } else if is_liquid {
             with_alpha(0x060D16, (0x44 as f32 + 0x24 as f32 * op) as u8)
         } else {
@@ -1222,10 +1244,10 @@ pub fn load_palette_with_look(cfg: &Config, look_file: Option<&LookFile>) -> Pal
         };
         let surface = if is_oled {
             rgba(0xFFFFFF09).into()
+        } else if is_hyperglass {
+            with_alpha(blend_rgb(0x182636, 0xFFFFFF, 0.14 * sh), (op * 74.0).round().clamp(34.0, 82.0) as u8)
         } else if is_liquid {
             with_alpha(blend_rgb(0x182636, 0xFFFFFF, 0.14 * sh), ((op * 0.42) * 255.0).round().clamp(52.0, 128.0) as u8)
-        } else if is_tinted {
-            with_alpha(blend_rgb(card_hex, acc_u, 0.08), card_alpha)
         } else {
             custom.card_bg.map(|c| with_alpha(c, card_alpha)).unwrap_or_else(|| rgba(0xFFFFFF0D).into())
         };
@@ -1322,8 +1344,8 @@ pub fn load_palette_with_look(cfg: &Config, look_file: Option<&LookFile>) -> Pal
             surface,
             surface_hover,
             surface_active,
-            card_bg: with_alpha(card_hex, if is_liquid { ((op * 0.84) * 255.0).round().clamp(112.0, 224.0) as u8 } else { 0xF2 }),
-            popover_bg: with_alpha(pop_hex, if is_liquid { ((op.max(0.82)) * 255.0).round().clamp(196.0, 246.0) as u8 } else { 0xFA }),
+            card_bg: with_alpha(card_hex, if is_hyperglass { card_alpha } else if is_liquid { ((op * 0.84) * 255.0).round().clamp(112.0, 224.0) as u8 } else { 0xF2 }),
+            popover_bg: with_alpha(pop_hex, if is_hyperglass { ((op.max(0.70)) * 212.0).round().clamp(150.0, 218.0) as u8 } else if is_liquid { ((op.max(0.82)) * 255.0).round().clamp(196.0, 246.0) as u8 } else { 0xFA }),
             tab_pill_bg: liquid_lens_bg,
             border,
             border_strong,
@@ -1356,8 +1378,8 @@ pub fn load_palette_with_look(cfg: &Config, look_file: Option<&LookFile>) -> Pal
             is_tinted,
             is_oled,
             font_family,
-            material: WindowMaterial::Solid,
-            glass_params: None,
+            material,
+            glass_params,
             text_scale: 1.0,
             look_active: false,
             language: cli_lang,
@@ -1372,18 +1394,18 @@ pub fn load_palette_with_look(cfg: &Config, look_file: Option<&LookFile>) -> Pal
         }
         let bg_alpha: u8 = match active_surface.as_str() {
             "solid" => 0xFF,
+            "hyperglass" => (op * 108.0).round().clamp(60.0, 118.0) as u8,
             "liquid" => (op.max(0.66) * 255.0).round().clamp(168.0, 246.0) as u8,
-            "tinted" => 0xEE,
             _ => 0xF7, // obsidian (crisp light slate)
         };
         let card_hex = custom.card_bg.unwrap_or(0xFFFFFF);
         let input_bg = custom
             .content_bg
-            .map(|c| with_alpha(c, if is_liquid { 0xC2 } else { 0xE6 }))
+            .map(|c| with_alpha(c, if is_hyperglass { 0x62 } else if is_liquid { 0xC2 } else { 0xE6 }))
             .unwrap_or_else(|| rgba(0x0F172A0B).into());
         let surface = custom
             .card_bg
-            .map(|c| with_alpha(c, if is_liquid { ((op * 0.80) * 255.0).round().clamp(140.0, 224.0) as u8 } else { 0xD8 }))
+            .map(|c| with_alpha(c, if is_hyperglass { (op * 116.0).round().clamp(64.0, 128.0) as u8 } else if is_liquid { ((op * 0.80) * 255.0).round().clamp(140.0, 224.0) as u8 } else { 0xD8 }))
             .unwrap_or_else(|| rgba(0x0F172A0A).into());
         let surface_hover = custom
             .hover
@@ -1468,8 +1490,8 @@ pub fn load_palette_with_look(cfg: &Config, look_file: Option<&LookFile>) -> Pal
             surface,
             surface_hover,
             surface_active,
-            card_bg: with_alpha(card_hex, if is_liquid { 0xD2 } else { 0xF5 }),
-            popover_bg: with_alpha(card_hex, if is_liquid { 0xEC } else { 0xFC }),
+            card_bg: with_alpha(card_hex, if is_hyperglass { (op * 124.0).round().clamp(72.0, 140.0) as u8 } else if is_liquid { 0xD2 } else { 0xF5 }),
+            popover_bg: with_alpha(card_hex, if is_hyperglass { 0xCE } else if is_liquid { 0xEC } else { 0xFC }),
             tab_pill_bg: liquid_lens_bg,
             border,
             border_strong,
@@ -1502,8 +1524,8 @@ pub fn load_palette_with_look(cfg: &Config, look_file: Option<&LookFile>) -> Pal
             is_tinted,
             is_oled,
             font_family,
-            material: WindowMaterial::Solid,
-            glass_params: None,
+            material,
+            glass_params,
             text_scale: 1.0,
             look_active: false,
             language: cli_lang,

@@ -1,5 +1,5 @@
 param(
-  [ValidateSet("check", "build", "release")]
+  [ValidateSet("check", "test", "build", "release")]
   [string]$Mode = "build"
 )
 
@@ -57,6 +57,7 @@ $env:CARGO_ENCODED_RUSTFLAGS = @(
 
 switch ($Mode) {
   "check"   { & "$cargoBin\cargo.exe" check }
+  "test"    { & "$cargoBin\cargo.exe" test }
   "build"   { & "$cargoBin\cargo.exe" build }
   "release" { & "$cargoBin\cargo.exe" build --release }
 }

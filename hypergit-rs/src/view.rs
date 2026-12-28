@@ -12,6 +12,7 @@ use crate::auth::{self, AuthStatus};
 use crate::config::{self, Config, DockMode};
 use crate::diff_popup::{HoldDiffView, POPUP_H, POPUP_W};
 use crate::git::{self, BranchInfo, CommitInfo, FileItem, FileSection, OpResult, RepoStatus, StashInfo};
+use crate::hub_client::HubClient;
 use crate::look::LookWatcher;
 use crate::publish_popup::{PUBLISH_H, PUBLISH_W, PublishRepoView};
 use crate::spring::{IslandRig, MotionPreset};
@@ -48,11 +49,12 @@ pub enum ActiveSlider {
 
 fn surface_to_idx(raw: &str) -> usize {
     match theme::normalize_surface(raw) {
-        "obsidian" => 1,
-        "tinted" => 2,
+        "hyperglass" => 0,
+        "liquid" => 1,
+        "obsidian" => 2,
         "solid" => 3,
         "oled" => 4,
-        _ => 0, // liquid is now first!
+        _ => 1, // liquid is default
     }
 }
 
@@ -310,6 +312,8 @@ pub struct HyperGitView {
     expanded_commit_show_all: bool,
     stashes: Vec<StashInfo>,
     auth: AuthStatus,
+    hub_client: Arc<HubClient>,
+    last_hub_sig: String,
 
     repo_popover: bool,
     branch_popover: bool,
@@ -395,6 +399,10 @@ impl HyperGitView {
             String::new()
         };
 
+        let hub_client = Arc::new(HubClient::start());
+        if cfg.sync_dcislands_hub {
+            hub_client.register(env!("CARGO_PKG_VERSION"), "#00B7C3");
+        }
         let mut this = Self {
             hwnd,
             expanded: open_now,
@@ -438,6 +446,8 @@ impl HyperGitView {
             expanded_commit_show_all: false,
             stashes: Vec::new(),
             auth: AuthStatus::default(),
+            hub_client,
+            last_hub_sig: String::new(),
             repo_popover: false,
             branch_popover: false,
             diff: None,
@@ -910,6 +920,14 @@ impl HyperGitView {
         let duration = Duration::from_secs_f32(secs);
         let title = title.into();
         let subtitle = subtitle.into();
+        if self.cfg.sync_dcislands_hub {
+            let acc = match kind {
+                ToastKind::Error => "#F87171",
+                ToastKind::Push | ToastKind::CleanTree | ToastKind::Commit | ToastKind::Success => "#34D399",
+                ToastKind::Info => "#38BDF8",
+            };
+            self.hub_client.notify(&title, &subtitle, acc);
+        }
         self.toast = Some(Toast {
             kind,
             title,
@@ -1091,6 +1109,19 @@ impl HyperGitView {
                 v.git_status = st;
                 v.rebuild_flat_rows();
                 v.loading_repo = false;
+                if v.cfg.sync_dcislands_hub {
+                    if let Some(ref s) = v.git_status {
+                        let dirty = s.staged.len() + s.unstaged.len() + s.untracked.len() + s.conflicted.len();
+                        let sig = format!("{}|{}|{dirty}", s.repo_name, s.branch);
+                        if sig != v.last_hub_sig {
+                            v.last_hub_sig = sig;
+                            v.hub_client.activity(&s.repo_name, &s.branch, dirty, "#00B7C3", true);
+                        }
+                    } else if !v.last_hub_sig.is_empty() {
+                        v.last_hub_sig.clear();
+                        v.hub_client.activity("", "", 0, "#00B7C3", false);
+                    }
+                }
                 cx.notify();
             });
         })
@@ -3081,6 +3112,7 @@ impl HyperGitView {
         let autohide_sub_t = self.rig.sample_toggle("set-autohide-sub", self.cfg.auto_hide_pill, preset, now);
         let t_autohide_invis = self.rig.sample_toggle("set-autohide-invis", self.cfg.auto_hide_invisible, preset, now);
         let t_auto = self.rig.sample_toggle("set-auto", autostart, preset, now);
+        let t_hub = self.rig.sample_toggle("set-dcislands-hub", self.cfg.sync_dcislands_hub, preset, now);
         let t_untr = self.rig.sample_toggle("set-untr", self.cfg.show_untracked, preset, now);
         let t_conf = self.rig.sample_toggle("set-conf", self.cfg.confirm_discard, preset, now);
         let t_up = self.rig.sample_toggle("set-up", self.cfg.default_push_set_upstream, preset, now);
@@ -3345,9 +3377,9 @@ impl HyperGitView {
                                                 .items_center()
                                                 .child(render_lens_pill(&p, surf_x.clamp(0.0, 4.0) * surf_slot_w, surf_slot_w, surf_vel))
                                                 .children([
-                                                    (0usize, "liquid", "Liquid"),
-                                                    (1usize, "obsidian", "Obsidian"),
-                                                    (2usize, "tinted", "Tint"),
+                                                    (0usize, "hyperglass", "HyperGlass"),
+                                                    (1usize, "liquid", "Liquid"),
+                                                    (2usize, "obsidian", "Obsidian"),
                                                     (3usize, "solid", "Solid"),
                                                     (4usize, "oled", "OLED"),
                                                 ].into_iter().map(|(ix, val, lbl)| {
@@ -3360,7 +3392,7 @@ impl HyperGitView {
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
-                                                        .text_size(px(if is_liq { 10.0 + 0.85 * prox } else { 10.2 }))
+                                                        .text_size(px(if is_liq { 9.3 + 0.65 * prox } else { 9.5 }))
                                                         .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                                                         .text_color(if active { if is_liq { p.text } else { p.accent } } else { p.text_dim })
                                                         .cursor_pointer()
@@ -3390,8 +3422,8 @@ impl HyperGitView {
                                         .child("Following rustyfiles look.json. Turn off Sync with RustyFiles to override locally."),
                                 )
                             })
-                            // Liquid Glass Magnifier Sliders (live opacity + watery refraction sheen!)
-                            .when(show_manual_pickers && cur_surface == "liquid", |el| {
+                            // Liquid Glass / HyperGlass Magnifier Sliders (live opacity + watery refraction sheen!)
+                            .when(show_manual_pickers && (cur_surface == "liquid" || cur_surface == "hyperglass"), |el| {
                                 el.child(
                                     div()
                                         .p(px(9.0))
@@ -3527,7 +3559,7 @@ impl HyperGitView {
                                                         .when(disabled, |d| d.cursor_default())
                                                         .on_click(cx.listener(move |this, _, window, cx| {
                                                             if disabled {
-                                                                this.notify_toast(ToastKind::Info, "OLED is dark-only", "Switch to Obsidian, Liquid, Tint, or Solid for Light mode.", false, cx);
+                                                                this.notify_toast(ToastKind::Info, "OLED is dark-only", "Switch to HyperGlass, Liquid, Obsidian, or Solid for Light mode.", false, cx);
                                                                 return;
                                                             }
                                                             this.cfg.theme_override = val.into();
@@ -4052,6 +4084,29 @@ impl HyperGitView {
                                 this.toast(if ok && !autostart { "Auto-start enabled" } else { "Auto-start disabled" }, ok, false, cx);
                                 cx.notify();
                             })))
+                            .child(self.setting_toggle(
+                                "set-dcislands-hub",
+                                "Sync with dcIslands Hub",
+                                Some(if self.hub_client.is_connected() {
+                                    "Connected · forwarding badge & notifications"
+                                } else {
+                                    "Ready · auto-connects when dcIslands runs"
+                                }),
+                                self.cfg.sync_dcislands_hub,
+                                t_hub,
+                                cx.listener(|this, _, _, cx| {
+                                    this.cfg.sync_dcislands_hub = !this.cfg.sync_dcislands_hub;
+                                    config::save(&this.cfg);
+                                    if this.cfg.sync_dcislands_hub {
+                                        this.hub_client.register(env!("CARGO_PKG_VERSION"), "#00B7C3");
+                                        this.last_hub_sig.clear();
+                                        this.trigger_status_refresh(cx);
+                                    } else {
+                                        this.hub_client.activity("", "", 0, "#00B7C3", false);
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
                             .child(self.setting_toggle("set-untr", "Show untracked files", None, self.cfg.show_untracked, t_untr, cx.listener(|this, _, _, cx| {
                                 this.cfg.show_untracked = !this.cfg.show_untracked;
                                 config::save(&this.cfg);
