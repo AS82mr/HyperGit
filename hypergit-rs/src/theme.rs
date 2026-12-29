@@ -111,6 +111,14 @@ pub struct Palette {
 }
 
 impl Palette {
+    pub fn tr(&self, source: &'static str) -> &'static str {
+        crate::i18n::tr(&self.language, source)
+    }
+
+    pub fn tr_format(&self, source: &str, arguments: &[&str]) -> String {
+        crate::i18n::format(&self.language, source, arguments)
+    }
+
     pub fn fs(&self, base: f32) -> gpui_kit::Pixels {
         gpui_kit::px((base * self.text_scale * 2.0).round() * 0.5)
     }

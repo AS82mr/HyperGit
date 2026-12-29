@@ -14,6 +14,7 @@ mod config;
 mod diff_popup;
 mod git;
 mod hub_client;
+mod i18n;
 mod look;
 mod publish_popup;
 mod spring;
