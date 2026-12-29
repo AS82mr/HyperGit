@@ -15,18 +15,10 @@ Review and stage changes, inspect diffs without losing your scroll, commit, push
 
 ---
 
-## Showcase Demo Video (1080p60)
+## Showcase Demo
 
 <div align="center">
-  <a href="https://github.com/AS82mr/HyperGit/blob/main/assets/hypergit-demo.mp4">
-    <img src="assets/hero-changes.png" alt="Watch the HyperGit 1080p60 Showcase Demo Video" width="680" />
-  </a>
-  <br />
-  <sub>
-    <strong><a href="https://github.com/AS82mr/HyperGit/blob/main/assets/hypergit-demo.mp4">Watch on GitHub</a></strong>
-    &nbsp;·&nbsp;
-    <a href="https://github.com/AS82mr/HyperGit/raw/main/assets/hypergit-demo.mp4">Direct MP4 (41s · 1080p60 · ~6 MB)</a>
-  </sub>
+  <img src="assets/hypergit-demo.gif" alt="HyperGit Showcase Demo" width="720" />
 </div>
 
 > Covers live hover-to-expand, staging, commit celebration, History accordion + scroll-locked Hold-to-Preview diff, HyperGlass/themes + 6-token HSV Theme Studio, 4-way drag &amp; drop (Right Pill → Floating Orb → Top Dock), Repo Organizer, and the Guided Publish to GitHub wizard.
