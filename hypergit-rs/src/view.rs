@@ -274,6 +274,7 @@ pub struct HyperGitView {
     pub drag_armed: Option<(i32, i32)>,
     pub dragging: bool,
     pub snap_hint: Option<DockMode>,
+    pub center_snapped: bool,
     pub active_slider: Option<ActiveSlider>,
     pub orb_cx: f32,
     pub orb_cy: f32,
@@ -410,6 +411,7 @@ impl HyperGitView {
             drag_armed: None,
             dragging: false,
             snap_hint: None,
+            center_snapped: false,
             active_slider: None,
             orb_cx: 452.0,
             orb_cy: 405.0,
@@ -724,26 +726,39 @@ impl HyperGitView {
     pub fn begin_drag(&mut self, cx: &mut Context<Self>) {
         self.dragging = true;
         self.snap_hint = None;
+        self.center_snapped = false;
         self.expanded = false;
         self.repo_popover = false;
         self.branch_popover = false;
         let preset = self.motion_preset();
+        let now = self.rig.now();
         self.rig.set_expanded(false, MotionPreset::Reduced);
         self.rig.set_popover_open(false, MotionPreset::Reduced);
         self.rig.set_orb_hover(1.0, preset);
-        self.clip_is_pill = true;
-        platform::set_island_clip_async(
-            self.hwnd,
-            DockMode::Float,
-            true,
-            false,
-            false,
-            false,
-            self.orb_cx,
-            self.orb_cy,
-            self.cfg.pill_height_px,
-            self.scale,
-        );
+        self.rig.drag_w.set_target(64.0, now, preset != MotionPreset::Reduced);
+        self.rig.drag_h.set_target(64.0, now, preset != MotionPreset::Reduced);
+        self.rig.drag_r.set_target(32.0, now, preset != MotionPreset::Reduced);
+        self.clip_is_pill = false;
+        platform::clear_clip_async(self.hwnd, false);
+        cx.notify();
+    }
+
+    pub fn update_drag_preview(&mut self, new_hint: Option<DockMode>, center_snapped: bool, cx: &mut Context<Self>) {
+        if new_hint == self.snap_hint && center_snapped == self.center_snapped {
+            return;
+        }
+        self.snap_hint = new_hint;
+        self.center_snapped = center_snapped;
+        let (dw, dh, dr) = match new_hint {
+            Some(DockMode::Top) => (156.0, 34.0, 17.0),
+            Some(DockMode::Left) | Some(DockMode::Right) => (30.0, 108.0, 15.0),
+            _ => (64.0, 64.0, 32.0),
+        };
+        let now = self.rig.now();
+        let anim = self.motion_preset() != MotionPreset::Reduced;
+        self.rig.drag_w.set_target(dw, now, anim);
+        self.rig.drag_h.set_target(dh, now, anim);
+        self.rig.drag_r.set_target(dr, now, anim);
         cx.notify();
     }
 
@@ -759,6 +774,7 @@ impl HyperGitView {
     ) {
         self.dragging = false;
         self.snap_hint = None;
+        self.center_snapped = false;
         self.suppress_click_until = Instant::now() + Duration::from_millis(240);
         self.cfg.dock_mode = target.as_str().into();
         if target == DockMode::Float {
@@ -5402,7 +5418,7 @@ impl Render for HyperGitView {
             root = root.font_family(font.clone());
         }
 
-        // ---- DRAGGING MODE: Compact Magnetic Orb with Live Edge-Snap Indicator ----
+        // ---- DRAGGING MODE: Live Shape Morphing (Orb <-> Top Pill <-> Side Capsule) + Center Magnetic Snap ----
         if self.dragging {
             let _ = platform::sync_glass(
                 self.hwnd,
@@ -5413,63 +5429,69 @@ impl Render for HyperGitView {
                 0.0,
                 false,
             );
+            let now_d = self.rig.now();
+            let dw = self.rig.drag_w.sample(now_d).max(28.0);
+            let dh = self.rig.drag_h.sample(now_d).max(28.0);
+            let dr = self.rig.drag_r.sample(now_d).min(dw.min(dh) * 0.5);
             let snap = self.snap_hint;
-            let ring_col = if snap.is_some() { p.accent } else { p.border_strong };
-            return root.child(
-                div()
-                    .w(px(win_w))
-                    .h(px(win_h))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .w(px(62.0))
-                            .h(px(62.0))
-                            .rounded(px(99.0))
-                            .bg(p.popover_bg)
-                            .border_2()
-                            .border_color(ring_col)
-                            .shadow_lg()
-                            .relative()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(3.0))
-                            .when(snap == Some(DockMode::Left), |el| {
-                                el.child(div().absolute().left_0().top(px(14.0)).bottom(px(14.0)).w(px(4.0)).rounded_r(px(4.0)).bg(p.accent))
-                            })
-                            .when(snap == Some(DockMode::Right), |el| {
-                                el.child(div().absolute().right_0().top(px(14.0)).bottom(px(14.0)).w(px(4.0)).rounded_l(px(4.0)).bg(p.accent))
-                            })
-                            .when(snap == Some(DockMode::Top), |el| {
-                                el.child(div().absolute().top_0().left(px(14.0)).right(px(14.0)).h(px(4.0)).rounded_b(px(4.0)).bg(p.accent))
-                            })
-                            .child(vec_icon(
-                                match snap {
-                                    Some(DockMode::Left) => IconName::PanelLeft,
-                                    Some(DockMode::Right) => IconName::PanelRight,
-                                    Some(DockMode::Top) => IconName::PanelTop,
-                                    _ => IconName::Move,
-                                },
-                                18.0,
-                                if snap.is_some() { p.accent } else { p.text },
-                            ))
-                            .child(
-                                div()
-                                    .text_size(p.fs(8.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(if snap.is_some() { p.accent } else { p.text_muted })
-                                    .child(match snap {
-                                        Some(DockMode::Left) => "SNAP L",
-                                        Some(DockMode::Right) => "SNAP R",
-                                        Some(DockMode::Top) => "TOP",
-                                        _ => "FLOAT",
-                                    }),
-                            ),
-                    ),
-            );
+            let ring_col = if self.center_snapped {
+                p.ok
+            } else if snap.is_some() {
+                p.accent
+            } else {
+                p.border_strong
+            };
+            let drag_shadow = vec![BoxShadow {
+                color: if self.center_snapped {
+                    rgba((0x34D399 << 8) | 0x48).into()
+                } else if snap.is_some() {
+                    p.accent_soft
+                } else {
+                    rgba(0x00000048).into()
+                },
+                offset: point(px(0.0), px(0.0)),
+                blur_radius: px(4.0),
+                spread_radius: px(0.0),
+                inset: false,
+            }];
+            let is_vert = matches!(snap, Some(DockMode::Left) | Some(DockMode::Right));
+            let lbl = match (snap, self.center_snapped) {
+                (Some(DockMode::Top), true) => "TOP · CENTER",
+                (Some(DockMode::Top), false) => "TOP EDGE",
+                (Some(DockMode::Left), true) => "L·C",
+                (Some(DockMode::Left), false) => "L",
+                (Some(DockMode::Right), true) => "R·C",
+                (Some(DockMode::Right), false) => "R",
+                _ => "ORB",
+            };
+            let mut body = div()
+                .w(px(dw))
+                .h(px(dh))
+                .bg(rgb(0x05070B))
+                .border(px(if snap.is_some() { 1.75 } else { 1.5 }))
+                .border_color(ring_col)
+                .shadow(drag_shadow)
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0));
+            body = match snap {
+                Some(DockMode::Left) => body.rounded_r(px(dr)).border_l_0(),
+                Some(DockMode::Right) => body.rounded_l(px(dr)).border_r_0(),
+                Some(DockMode::Top) if self.cfg.pure_black_notch => body.rounded_b(px(dr)).border_t_0(),
+                _ => body.rounded(px(dr)),
+            };
+            if is_vert {
+                body = body.flex_col().child(div().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(ring_col));
+            } else {
+                body = body
+                    .child(div().w(px(7.0)).h(px(7.0)).rounded(px(99.0)).bg(ring_col))
+                    .child(div().text_size(px(10.0)).font_weight(FontWeight::BOLD).text_color(ring_col).child(lbl));
+            }
+            if self.rig.drag_w.is_moving() || self.rig.drag_h.is_moving() || self.rig.drag_r.is_moving() {
+                window.request_animation_frame();
+            }
+            return root.child(div().w(px(win_w)).h(px(win_h)).flex().items_center().justify_center().child(body));
         }
 
         // ---- RESTING / MORPHING ISLAND GEOMETRY FOR ALL 4 DOCK MODES ----
@@ -5499,7 +5521,7 @@ impl Render for HyperGitView {
 
         let cur_w = (pill_w + (target_w - pill_w) * w_raw).clamp(22.0, 438.0);
         let cur_h = (pill_h + (target_h - pill_h) * h_raw).clamp(30.0, win_h - 10.0);
-        let radius = pill_rad + (22.0 - pill_rad) * w_clamped;
+        let radius = (pill_rad + (22.0 - pill_rad) * w_clamped).min(cur_w.min(cur_h) * 0.5);
 
         // Compute capsule position inside the HWND so collapsed pill sits EXACTLY at `(orb_cx, orb_cy)`
         // and morphs smoothly into the expanded panel with 0px gap on Right / Left / Top edges!
@@ -5587,6 +5609,13 @@ impl Render for HyperGitView {
             p.accent_border
         };
 
+        let aa_shadow = vec![BoxShadow {
+            color: rgba(0x00000040).into(),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(4.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }];
         let mut capsule = div()
             .absolute()
             .left(px(cap_left))
@@ -5595,9 +5624,9 @@ impl Render for HyperGitView {
             .h(px(cur_h))
             .when(invis_tucked, |el| el.opacity(0.0))
             .bg(capsule_bg)
-            .when(!pure_collapsed, |el| el.border_1().border_color(pill_border))
+            .when(!pure_collapsed, |el| el.border(px(1.5)).border_color(pill_border))
             .overflow_hidden()
-            .when(!pure_collapsed && !glass_active && (w_clamped > 0.25 || dock == DockMode::Float), |el| el.shadow_lg());
+            .when(!pure_collapsed && !glass_active && (w_clamped > 0.25 || dock == DockMode::Float), |el| el.shadow(aa_shadow));
 
         // Crisp flush corner rounding matching each dock edge (0px flat edge glued to screen!)
         capsule = match dock {

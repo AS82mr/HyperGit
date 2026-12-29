@@ -216,10 +216,10 @@ fn luminance(c: u32) -> f32 {
 fn builtin_themes(dark: bool) -> Vec<ThemeEntry> {
     vec![
         ThemeEntry {
-            id: "builtin:default".into(),
-            label: "Default".into(),
+            id: "builtin:oled".into(),
+            label: "OLED".into(),
             source: ThemeSource::BuiltIn,
-            bg_hex: if dark { 0x0B0F15 } else { 0xEDF1F7 },
+            bg_hex: 0x000000,
             accent_hex: 0x00B7C3,
         },
         ThemeEntry {
@@ -228,6 +228,13 @@ fn builtin_themes(dark: bool) -> Vec<ThemeEntry> {
             source: ThemeSource::BuiltIn,
             bg_hex: if dark { 0x050507 } else { 0xFAF8F2 },
             accent_hex: if dark { 0xFACC15 } else { 0xCA8A04 },
+        },
+        ThemeEntry {
+            id: "builtin:default".into(),
+            label: "Default".into(),
+            source: ThemeSource::BuiltIn,
+            bg_hex: if dark { 0x0B0F15 } else { 0xEDF1F7 },
+            accent_hex: 0x00B7C3,
         },
         ThemeEntry {
             id: "builtin:midnight".into(),
@@ -249,6 +256,20 @@ fn builtin_themes(dark: bool) -> Vec<ThemeEntry> {
             source: ThemeSource::BuiltIn,
             bg_hex: if dark { 0x091310 } else { 0xECF6F2 },
             accent_hex: 0x10B981,
+        },
+        ThemeEntry {
+            id: "builtin:rose".into(),
+            label: "Rose".into(),
+            source: ThemeSource::BuiltIn,
+            bg_hex: if dark { 0x140B10 } else { 0xFDF2F5 },
+            accent_hex: 0xF43F5E,
+        },
+        ThemeEntry {
+            id: "builtin:nord".into(),
+            label: "Nord".into(),
+            source: ThemeSource::BuiltIn,
+            bg_hex: if dark { 0x11161F } else { 0xEEF3F8 },
+            accent_hex: 0x38BDF8,
         },
     ]
 }
@@ -661,10 +682,25 @@ fn resolve_theme_tokens(id: &str, dark: bool) -> (String, CustomThemeTokens) {
                 },
             );
         }
+        if slug == "oled" {
+            return (
+                "OLED".to_string(),
+                CustomThemeTokens {
+                    window_bg: Some(0x000000),
+                    card_bg: Some(0x0B0C10),
+                    content_bg: Some(0x06070A),
+                    accent: Some(0x00B7C3),
+                    border: Some((0xFFFFFF, 0x1A)),
+                    ..Default::default()
+                },
+            );
+        }
         let (label, bg, acc) = match slug {
             "midnight" => ("Midnight", if dark { 0x0B0E1D } else { 0xEEF0FA }, 0x7C8CFF),
             "amber" => ("Amber", if dark { 0x12100E } else { 0xF7F4EF }, 0xF59E0B),
             "emerald" => ("Emerald", if dark { 0x091310 } else { 0xECF6F2 }, 0x10B981),
+            "rose" => ("Rose", if dark { 0x140B10 } else { 0xFDF2F5 }, 0xF43F5E),
+            "nord" => ("Nord", if dark { 0x11161F } else { 0xEEF3F8 }, 0x38BDF8),
             _ => ("Default", if dark { 0x0B0F15 } else { 0xEDF1F7 }, 0x00B7C3),
         };
         return (

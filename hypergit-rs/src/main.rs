@@ -27,6 +27,7 @@ use config::DockMode;
 const PANEL_LOGICAL_W: f32 = 452.0;
 const PANEL_LOGICAL_H: f32 = 810.0;
 const SNAP_THRESHOLD_PX: i32 = 54;
+const CENTER_MAGNET_PX: i32 = 24;
 
 #[derive(Clone, Debug)]
 pub enum HostCmd {
@@ -249,6 +250,7 @@ fn main() {
                 let mut last_pull: f32 = 0.0;
                 let mut last_orb_hov: f32 = 0.0;
                 let mut last_drag_pt: (i32, i32) = (i32::MIN, i32::MIN);
+                let mut drag_draw: Option<(f32, f32)> = None;
 
                 loop {
                     if stop_bg.load(Ordering::Relaxed) {
@@ -301,43 +303,102 @@ fn main() {
                                         v.drag_armed = None;
                                         v.begin_drag(cx);
                                         last_drag_pt = (i32::MIN, i32::MIN);
+                                        drag_draw = Some((cx_px as f32, cy_px as f32));
                                         enter_since = None;
                                         leave_since = None;
                                     }
                                 }
                             }
 
-                            // ---- 2. Active drag-and-drop with live magnetic edge snapping ----
+                            // ---- 2. Active drag-and-drop with live shape morph & magnetic center snapping ----
                             if v.dragging {
                                 if lmb {
                                     let wa = win::platform::work_area_for_point(cx_px, cy_px);
-                                    let snap = if (cx_px - wa.0).abs() <= SNAP_THRESHOLD_PX {
+                                    let mon_cx = (wa.0 + wa.2) / 2;
+                                    let mon_cy = (wa.1 + wa.3) / 2;
+                                    let snap = if (cy_px - wa.1).abs() <= SNAP_THRESHOLD_PX {
+                                        Some(DockMode::Top)
+                                    } else if (cx_px - wa.0).abs() <= SNAP_THRESHOLD_PX {
                                         Some(DockMode::Left)
                                     } else if (wa.2 - cx_px).abs() <= SNAP_THRESHOLD_PX {
                                         Some(DockMode::Right)
-                                    } else if (cy_px - wa.1).abs() <= SNAP_THRESHOLD_PX {
-                                        Some(DockMode::Top)
                                     } else {
                                         None
                                     };
-                                    if v.snap_hint != snap {
-                                        v.snap_hint = snap;
-                                        cx.notify();
-                                    }
-                                    if (cx_px - last_drag_pt.0).abs() >= 1 || (cy_px - last_drag_pt.1).abs() >= 1 {
-                                        last_drag_pt = (cx_px, cy_px);
-                                        win::platform::move_window_async(v.hwnd, cx_px - win_w / 2, cy_px - win_h / 2);
+                                    let magnet_center = match snap {
+                                        Some(DockMode::Top) => (cx_px - mon_cx).abs() <= CENTER_MAGNET_PX,
+                                        Some(DockMode::Left) | Some(DockMode::Right) => (cy_px - mon_cy).abs() <= CENTER_MAGNET_PX,
+                                        None | Some(DockMode::Float) => false,
+                                    };
+                                    v.update_drag_preview(snap, magnet_center, cx);
+                                    let (target_x, target_y) = match snap {
+                                        Some(DockMode::Top) => {
+                                            let pad_x = (88.0 * scale) as i32;
+                                            let tx = if magnet_center {
+                                                mon_cx
+                                            } else {
+                                                cx_px.clamp(wa.0 + pad_x, (wa.2 - pad_x).max(wa.0 + pad_x))
+                                            };
+                                            (tx, wa.1 + (17.0 * scale).round() as i32)
+                                        }
+                                        Some(DockMode::Left) => {
+                                            let pad_y = (60.0 * scale) as i32;
+                                            let ty = if magnet_center {
+                                                mon_cy
+                                            } else {
+                                                cy_px.clamp(wa.1 + pad_y, (wa.3 - pad_y).max(wa.1 + pad_y))
+                                            };
+                                            (wa.0 + (15.0 * scale).round() as i32, ty)
+                                        }
+                                        Some(DockMode::Right) => {
+                                            let pad_y = (60.0 * scale) as i32;
+                                            let ty = if magnet_center {
+                                                mon_cy
+                                            } else {
+                                                cy_px.clamp(wa.1 + pad_y, (wa.3 - pad_y).max(wa.1 + pad_y))
+                                            };
+                                            (wa.2 - (15.0 * scale).round() as i32, ty)
+                                        }
+                                        _ => {
+                                            let pad = (36.0 * scale) as i32;
+                                            (
+                                                cx_px.clamp(wa.0 + pad, (wa.2 - pad).max(wa.0 + pad)),
+                                                cy_px.clamp(wa.1 + pad, (wa.3 - pad).max(wa.1 + pad)),
+                                            )
+                                        }
+                                    };
+                                    let (mut cur_x, mut cur_y) = drag_draw.unwrap_or((target_x as f32, target_y as f32));
+                                    let dx = target_x as f32 - cur_x;
+                                    let dy = target_y as f32 - cur_y;
+                                    cur_x = if dx.abs() < 0.5 { target_x as f32 } else { cur_x + dx * 0.34 };
+                                    cur_y = if dy.abs() < 0.5 { target_y as f32 } else { cur_y + dy * 0.34 };
+                                    drag_draw = Some((cur_x, cur_y));
+                                    let draw_x = cur_x.round() as i32;
+                                    let draw_y = cur_y.round() as i32;
+                                    if (draw_x - last_drag_pt.0).abs() >= 1 || (draw_y - last_drag_pt.1).abs() >= 1 {
+                                        last_drag_pt = (draw_x, draw_y);
+                                        win::platform::move_window_async(v.hwnd, draw_x - win_w / 2, draw_y - win_h / 2);
                                     }
                                 } else {
-                                    // Drop! Snap to hovered edge or float as a mini circle right here
+                                    drag_draw = None;
                                     let wa = win::platform::work_area_for_point(cx_px, cy_px);
+                                    let mon_cx = (wa.0 + wa.2) / 2;
+                                    let mon_cy = (wa.1 + wa.3) / 2;
                                     let target = v.snap_hint.unwrap_or(DockMode::Float);
                                     let frac = match target {
                                         DockMode::Left | DockMode::Right => {
-                                            ((cy_px - wa.1) as f32 / (wa.3 - wa.1).max(1) as f32).clamp(0.06, 0.94)
+                                            if (cy_px - mon_cy).abs() <= CENTER_MAGNET_PX {
+                                                0.5
+                                            } else {
+                                                ((cy_px - wa.1) as f32 / (wa.3 - wa.1).max(1) as f32).clamp(0.06, 0.94)
+                                            }
                                         }
                                         DockMode::Top => {
-                                            ((cx_px - wa.0) as f32 / (wa.2 - wa.0).max(1) as f32).clamp(0.08, 0.92)
+                                            if (cx_px - mon_cx).abs() <= CENTER_MAGNET_PX {
+                                                0.5
+                                            } else {
+                                                ((cx_px - wa.0) as f32 / (wa.2 - wa.0).max(1) as f32).clamp(0.08, 0.92)
+                                            }
                                         }
                                         DockMode::Float => v.cfg.dock_pos_frac,
                                     };

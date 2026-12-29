@@ -199,6 +199,10 @@ pub struct IslandRig {
     pub pill_flash: Motion,
     /// Floating orb hover/drag scale feel (0.0 -> 1.0).
     pub orb_hover: Motion,
+    /// Live drag shape morphing springs (orb <-> top pill <-> side capsule).
+    pub drag_w: Motion,
+    pub drag_h: Motion,
+    pub drag_r: Motion,
     /// Collapsed edge capsule auto-hide slide (0.0 = tucked off edge, 1.0 = visible).
     pub pill_reveal: Motion,
     /// History commit list reveal animation when switching repos (0.0 -> 1.0).
@@ -235,6 +239,9 @@ impl IslandRig {
             celebrate: Motion::at(SpringSpec::new(9.5, 0.78), 1.0),
             pill_flash: Motion::at(SpringSpec::critical(5.5), 0.0),
             orb_hover: Motion::at(SpringSpec::new(34.0, 0.74), 0.0),
+            drag_w: Motion::at(SpringSpec::new(28.0, 0.78), 64.0),
+            drag_h: Motion::at(SpringSpec::new(28.0, 0.78), 64.0),
+            drag_r: Motion::at(SpringSpec::new(28.0, 0.84), 32.0),
             pill_reveal: Motion::at(SpringSpec::new(34.0, 0.80), 1.0),
             history_reveal: Motion::at(SpringSpec::new(28.0, 0.86), 1.0),
             commit_accordions: HashMap::new(),
@@ -430,6 +437,9 @@ impl IslandRig {
             || self.celebrate.is_moving()
             || self.pill_flash.is_moving()
             || self.orb_hover.is_moving()
+            || self.drag_w.is_moving()
+            || self.drag_h.is_moving()
+            || self.drag_r.is_moving()
             || self.pill_reveal.is_moving()
             || self.history_reveal.is_moving()
             || self.commit_accordions.values().any(|m| m.is_moving())

@@ -671,11 +671,11 @@ pub mod platform {
         let sc = scale.max(0.5);
 
         let (left, top, right, bottom, radius) = if dragging {
-            let diam = (72.0 * sc).round() as i32;
-            let rad = diam / 2;
+            let diam = (196.0 * sc).round() as i32;
+            let rad = (36.0 * sc).round() as i32;
             let cx = il + cl_w / 2;
             let cy = it + cl_h / 2;
-            (cx - rad, cy - rad, cx + rad, cy + rad, rad)
+            (cx - diam / 2, cy - diam / 2, cx + diam / 2, cy + diam / 2, rad)
         } else if auto_hide && dock != DockMode::Float {
             // Sleek 4px trigger sliver flush on docked edge (multi-monitor safe, zero click blocking!)
             let sliver = (4.0 * sc).round().max(3.0) as i32;
@@ -706,38 +706,39 @@ pub mod platform {
                 DockMode::Float => unreachable!(),
             }
         } else {
+            let pad = 6;
             match dock {
                 DockMode::Right => {
-                    let pw = ((if notch_mode { 36.0 } else { 48.0 }) * sc).round() as i32;
+                    let pw = ((if notch_mode { 36.0 } else { 48.0 }) * sc).round() as i32 + pad;
                     let ph_l = if notch_mode { 104.0 } else { pill_h_logical + 16.0 };
-                    let ph = (ph_l * sc).round() as i32;
-                    let rad = ((if notch_mode { 14.0 } else { 18.0 }) * sc).round().max(8.0) as i32;
+                    let ph = (ph_l * sc).round() as i32 + pad * 2;
+                    let rad = ((if notch_mode { 14.0 } else { 18.0 }) * sc).round().max(8.0) as i32 + pad;
                     let cy = it + (orb_cy_logical * sc).round() as i32;
                     let top = (cy - ph / 2).max(0);
                     let bottom = (top + ph).min(win_h);
                     ((il + cl_w - pw).max(0), top, win_w + rad, bottom, rad)
                 }
                 DockMode::Left => {
-                    let pw = ((if notch_mode { 36.0 } else { 48.0 }) * sc).round() as i32;
+                    let pw = ((if notch_mode { 36.0 } else { 48.0 }) * sc).round() as i32 + pad;
                     let ph_l = if notch_mode { 104.0 } else { pill_h_logical + 16.0 };
-                    let ph = (ph_l * sc).round() as i32;
-                    let rad = ((if notch_mode { 14.0 } else { 18.0 }) * sc).round().max(8.0) as i32;
+                    let ph = (ph_l * sc).round() as i32 + pad * 2;
+                    let rad = ((if notch_mode { 14.0 } else { 18.0 }) * sc).round().max(8.0) as i32 + pad;
                     let cy = it + (orb_cy_logical * sc).round() as i32;
                     let top = (cy - ph / 2).max(0);
                     let bottom = (top + ph).min(win_h);
                     (-rad, top, (il + pw).min(win_w), bottom, rad)
                 }
                 DockMode::Top => {
-                    let pw = ((if notch_mode { 136.0 } else { 196.0 }) * sc).round() as i32;
-                    let ph = ((if notch_mode { 38.0 } else { 48.0 }) * sc).round() as i32;
-                    let rad = ((if notch_mode { 15.0 } else { 20.0 }) * sc).round().max(10.0) as i32;
+                    let pw = ((if notch_mode { 136.0 } else { 196.0 }) * sc).round() as i32 + pad * 2;
+                    let ph = ((if notch_mode { 38.0 } else { 48.0 }) * sc).round() as i32 + pad;
+                    let rad = ((if notch_mode { 15.0 } else { 20.0 }) * sc).round().max(10.0) as i32 + pad;
                     let cx = il + (orb_cx_logical * sc).round() as i32;
                     let left = (cx - pw / 2).max(0);
                     let right = (left + pw).min(win_w);
                     (left, -rad, right, (it + ph).min(win_h), rad)
                 }
                 DockMode::Float => {
-                    let diam = ((if notch_mode { 56.0 } else { 70.0 }) * sc).round() as i32;
+                    let diam = ((if notch_mode { 56.0 } else { 70.0 }) * sc).round() as i32 + pad * 2;
                     let rad = diam / 2;
                     let cx = il + (orb_cx_logical * sc).round() as i32;
                     let cy = it + (orb_cy_logical * sc).round() as i32;
