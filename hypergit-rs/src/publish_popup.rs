@@ -208,7 +208,7 @@ impl PublishRepoView {
         let url = self.remote_input.read(cx).value().to_string();
         if !git::is_valid_remote_url(&url) {
             self.status_err = Some((
-                "Paste a valid Git remote URL (https://…, git@…, ssh://…) or local bare repo path.".into(),
+                self.palette.tr("Paste a valid Git remote URL (https://…, git@…, ssh://…) or local bare repo path.").into(),
                 false,
             ));
             cx.notify();
@@ -824,7 +824,7 @@ impl Render for PublishRepoView {
                                                     let lbl = if tpl == GitignoreTemplate::Auto {
                                                         p.tr_format("Auto ({})", &[detected.label()])
                                                     } else {
-                                                        tpl.label().to_string()
+                                                        p.tr(tpl.label()).to_string()
                                                     };
                                                     let hov = p.surface_hover;
                                                     let hov_bdr = p.border_strong;
@@ -923,7 +923,7 @@ impl Render for PublishRepoView {
                                                     .text_size(px(10.8))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(p.danger)
-                                                    .child(msg),
+                                                    .child(if crate::i18n::is_korean(&p.language) { format!("{}: {}", p.tr("Publish failed"), msg) } else { msg }),
                                             )
                                             .when(auth_err, |col| {
                                                 col.child(

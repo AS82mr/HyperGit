@@ -838,7 +838,7 @@ impl HyperGitView {
             DockMode::Top => "Docked to top Dynamic Island",
             DockMode::Float => "Floating circle mode",
         };
-        self.notify_toast(ToastKind::Info, label, "Drag the pill anytime to reposition.", false, cx);
+        self.notify_toast(ToastKind::Info, self.palette.tr(label), self.palette.tr("Drag the pill anytime to reposition."), false, cx);
     }
 
     pub fn toggle_expanded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -963,13 +963,22 @@ impl HyperGitView {
 
     fn toast(&mut self, msg: impl Into<String>, ok: bool, auth_error: bool, cx: &mut Context<Self>) {
         let kind = if ok { ToastKind::Success } else { ToastKind::Error };
-        self.notify_toast(kind, msg, "", auth_error, cx);
+        if !ok && crate::i18n::is_korean(&self.palette.language) {
+            let (title, detail) = crate::i18n::result_message(&self.palette.language, false, msg.into());
+            self.notify_toast(kind, title, detail, auth_error, cx);
+        } else {
+            self.notify_toast(kind, msg, "", auth_error, cx);
+        }
     }
 
     fn apply_op_toast(&mut self, res: OpResult, cx: &mut Context<Self>) {
         if res.ok && res.message.to_ascii_lowercase().contains("pushed") {
             let br = self.git_status.as_ref().map(|s| s.branch.as_str()).unwrap_or("origin");
-            self.notify_toast(ToastKind::Push, format!("Shipped to {br}!"), "All commits are live on remote.", false, cx);
+            let title = self.palette.tr_format("Shipped to {}!", &[br]);
+            self.notify_toast(ToastKind::Push, title, self.palette.tr("All commits are live on remote."), false, cx);
+        } else if res.ok && crate::i18n::is_korean(&self.palette.language) {
+            let (title, detail) = crate::i18n::result_message(&self.palette.language, true, res.message);
+            self.notify_toast(ToastKind::Success, title, detail, false, cx);
         } else {
             self.toast(res.message, res.ok, res.auth_error, cx);
         }
@@ -1251,7 +1260,7 @@ impl HyperGitView {
         }).unwrap_or(0);
         let set_up = self.cfg.default_push_set_upstream;
         if msg.trim().is_empty() && !amend {
-            self.notify_toast(ToastKind::Error, "Message needed", "Write a quick commit summary first.", false, cx);
+            self.notify_toast(ToastKind::Error, self.palette.tr("Message needed"), self.palette.tr("Write a quick commit summary first."), false, cx);
             return;
         }
         let summary_short: String = {
@@ -1263,6 +1272,7 @@ impl HyperGitView {
             }
         };
         let include_untr = self.cfg.show_untracked;
+        let language = self.palette.language.clone();
         self.busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1271,32 +1281,32 @@ impl HyperGitView {
                 .spawn(async move {
                     let c = git::commit(&root, &msg, amend);
                     if !c.ok {
-                        return (false, ToastKind::Error, "Commit failed".to_string(), c.message, c.auth_error);
+                        return (false, ToastKind::Error, crate::i18n::tr(&language, "Commit failed").to_string(), c.message, c.auth_error);
                     }
-                    let files_label = if staged_hint == 1 { "1 file".to_string() } else { format!("{staged_hint} files") };
+                    let files_label = if staged_hint == 1 { crate::i18n::tr(&language, "1 file").to_string() } else { crate::i18n::format(&language, "{} files", &[&staged_hint.to_string()]) };
                     let now_clean = git::get_status(&root).map(|s| s.total_changes(include_untr) == 0).unwrap_or(false);
                     if and_push {
                         let p = git::push(&root, &branch, set_up);
                         if p.ok {
                             let br = if branch.is_empty() { "remote".to_string() } else { branch };
                             let sub = if now_clean {
-                                format!("Tree spotless · {files_label} live on {br}")
+                                crate::i18n::format(&language, "Tree spotless · {} live on {}", &[&files_label, &br])
                             } else {
-                                format!("{files_label} pushed · \"{summary_short}\"")
+                                crate::i18n::format(&language, "{} pushed · \"{}\"", &[&files_label, &summary_short])
                             };
-                            (true, ToastKind::Push, format!("Shipped to {br}!"), sub, false)
+                            (true, ToastKind::Push, crate::i18n::format(&language, "Shipped to {}!", &[&br]), sub, false)
                         } else {
-                            (true, ToastKind::Error, "Committed — push failed".to_string(), p.message, p.auth_error)
+                            (true, ToastKind::Error, crate::i18n::tr(&language, "Committed — push failed").to_string(), p.message, p.auth_error)
                         }
                     } else if now_clean {
                         let sub = if amend {
-                            "Amended cleanly · Nice session.".to_string()
+                            crate::i18n::tr(&language, "Amended cleanly · Nice session.").to_string()
                         } else {
-                            format!("{files_label} saved · Clean working tree!")
+                            crate::i18n::format(&language, "{} saved · Clean working tree!", &[&files_label])
                         };
-                        (true, ToastKind::CleanTree, "Tree spotless!".to_string(), sub, false)
+                        (true, ToastKind::CleanTree, crate::i18n::tr(&language, "Tree spotless!").to_string(), sub, false)
                     } else {
-                        let t = if amend { "Commit amended!" } else { "Committed!" };
+                        let t = crate::i18n::tr(&language, if amend { "Commit amended!" } else { "Committed!" });
                         let sub = if summary_short.is_empty() { files_label } else { format!("{files_label} · \"{summary_short}\"") };
                         (true, ToastKind::Commit, t.to_string(), sub, false)
                     }
@@ -1362,8 +1372,8 @@ impl HyperGitView {
         self.switch_repo(dir, cx);
         self.notify_toast(
             ToastKind::Push,
-            "Published to Remote!",
-            "Folder linked, committed & pushed upstream.",
+            self.palette.tr("Published to Remote!"),
+            self.palette.tr("Folder linked, committed & pushed upstream."),
             false,
             cx,
         );
@@ -1373,7 +1383,7 @@ impl HyperGitView {
     fn open_publish_wizard(&mut self, dir: String, cx: &mut Context<Self>) {
         let target = dir.trim().to_string();
         if target.is_empty() || !Path::new(&target).is_dir() {
-            self.toast("Open a valid folder first.", false, false, cx);
+            self.toast(self.palette.tr("Open a valid folder first."), false, false, cx);
             return;
         }
         if let Some(old) = self.publish_popup.take() {
@@ -1637,13 +1647,13 @@ impl HyperGitView {
         match git::commit_web_url(origin, hash) {
             Some(url) => {
                 if platform::open_url(&url) {
-                    self.notify_toast(ToastKind::Info, format!("Opened {short} in browser"), url, false, cx);
+                    self.notify_toast(ToastKind::Info, self.palette.tr_format("Opened {} in browser", &[short]), url, false, cx);
                 } else {
-                    self.toast("Could not launch default browser.", false, false, cx);
+                    self.toast(self.palette.tr("Could not launch default browser."), false, false, cx);
                 }
             }
             None => {
-                self.notify_toast(ToastKind::Error, "No remote web URL", "Add a GitHub/GitLab/Bitbucket origin remote first.", false, cx);
+                self.notify_toast(ToastKind::Error, self.palette.tr("No remote web URL"), self.palette.tr("Add a GitHub/GitLab/Bitbucket origin remote first."), false, cx);
             }
         }
     }
@@ -1863,7 +1873,7 @@ impl HyperGitView {
                             .when(sec == FileSection::Unstaged, |el| {
                                 let r = root.clone();
                                 el.child(self.mini_icon_btn("discard-all", IconName::Undo2, p.danger, cx.listener(move |this, _, _, cx| {
-                                    this.confirm = Some(("Discard ALL unstaged & untracked changes?".into(), ConfirmAction::DiscardAll));
+                                    this.confirm = Some((this.palette.tr("Discard ALL unstaged & untracked changes?").into(), ConfirmAction::DiscardAll));
                                     cx.notify();
                                 })))
                                 .child(self.mini_icon_btn("stage-all", IconName::Plus, p.text_dim, cx.listener(move |this, _, _, cx| {
@@ -1996,7 +2006,7 @@ impl HyperGitView {
                                         cx.stop_propagation();
                                         if this.cfg.confirm_discard {
                                             this.confirm = Some((
-                                                format!("Discard {}?", fp_d),
+                                                this.palette.tr_format("Discard {}?", &[&fp_d]),
                                                 ConfirmAction::DiscardFile { path: fp_d.clone(), untracked: is_un },
                                             ));
                                             cx.notify();
@@ -2301,7 +2311,7 @@ impl HyperGitView {
                             })))
                         })
                         .child(self.chip_btn("undo-clean", Some(IconName::Undo2), p.tr("Undo last commit"), false, false, cx.listener(|this, _, _, cx| {
-                            this.confirm = Some(("Undo last commit? (Changes stay staged)".into(), ConfirmAction::UndoCommit));
+                            this.confirm = Some((this.palette.tr("Undo last commit? (Changes stay staged)").into(), ConfirmAction::UndoCommit));
                             cx.notify();
                         }))),
                 )
@@ -2397,7 +2407,7 @@ impl HyperGitView {
                                                 this.run_git_op(cx, move || git::stash_pop(&r, &rf), true, false);
                                             })))
                                             .child(self.chip_btn(format!("drop-{i}"), None, p.tr("Drop"), false, true, cx.listener(move |this, _, _, cx| {
-                                                this.confirm = Some((format!("Drop {ref_d}?"), ConfirmAction::DropStash(ref_d.clone())));
+                                                this.confirm = Some((this.palette.tr_format("Drop {}?", &[&ref_d]), ConfirmAction::DropStash(ref_d.clone())));
                                                 cx.notify();
                                             }))),
                                     )
@@ -2427,7 +2437,7 @@ impl HyperGitView {
                                             .child(div().text_size(p.fs(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(p.tr("Recent Commits"))),
                                     )
                                     .child(self.chip_btn("undo-hist", Some(IconName::Undo2), p.tr("Undo Last"), false, false, cx.listener(|this, _, _, cx| {
-                                        this.confirm = Some(("Undo last commit? (Changes stay staged)".into(), ConfirmAction::UndoCommit));
+                                        this.confirm = Some((this.palette.tr("Undo last commit? (Changes stay staged)").into(), ConfirmAction::UndoCommit));
                                         cx.notify();
                                     }))),
                             )
@@ -2603,7 +2613,7 @@ impl HyperGitView {
                                                                 })
                                                                 .child(self.chip_btn(format!("cm-rv-{ci}"), Some(IconName::RotateCcw), p.tr("Revert"), false, true, cx.listener(move |this, _, _, cx| {
                                                                     this.confirm = Some((
-                                                                        format!("Revert entire commit {s_rev_all}?"),
+                                                                        this.palette.tr_format("Revert entire commit {}?", &[&s_rev_all]),
                                                                         ConfirmAction::RevertCommit { hash: h_rev_all.clone() },
                                                                     ));
                                                                     cx.notify();
@@ -2718,7 +2728,7 @@ impl HyperGitView {
                                                                 .child(self.mini_icon_btn(format!("cf-rev-{ci}-{fi}"), IconName::Undo2, p.danger, cx.listener(move |this, _, _, cx| {
                                                                     cx.stop_propagation();
                                                                     this.confirm = Some((
-                                                                        format!("Revert {p_rev} from {s_rev}?"),
+                                                                        this.palette.tr_format("Revert {} from {}?", &[&p_rev, &s_rev]),
                                                                         ConfirmAction::RevertCommitFile {
                                                                             hash: h_rev.clone(),
                                                                             path: p_rev.clone(),
@@ -2804,7 +2814,7 @@ impl HyperGitView {
                                         })))
                                         .when(self.auth.has_plaintext_credentials, |el2| {
                                             el2.child(self.chip_btn("arch-cred", None, p.tr("Archive Plaintext"), false, false, cx.listener(|this, _, _, cx| {
-                                                this.confirm = Some(("Back up & remove plaintext ~/.git-credentials?".into(), ConfirmAction::ArchivePlaintext));
+                                                this.confirm = Some((this.palette.tr("Back up & remove plaintext ~/.git-credentials?").into(), ConfirmAction::ArchivePlaintext));
                                                 cx.notify();
                                             })))
                                         }),
@@ -2846,7 +2856,7 @@ impl HyperGitView {
                                             .child(if self.auth.using_manager {
                                                 format!("GCM {}", self.auth.gcm_version)
                                             } else {
-                                                format!("helper: {}", if self.auth.effective_helper.is_empty() { "none" } else { &self.auth.effective_helper })
+                                                p.tr_format("helper: {}", &[if self.auth.effective_helper.is_empty() { p.tr("none") } else { &self.auth.effective_helper }])
                                             }),
                                     ),
                             )
@@ -2902,13 +2912,13 @@ impl HyperGitView {
                                                 })))
                                             })
                                             .child(self.chip_btn(format!("out-{i}"), Some(IconName::LogOut), "", false, true, cx.listener(move |this, _, _, cx| {
-                                                this.confirm = Some((format!("Unlink @{a_out} from vault?"), ConfirmAction::LogoutAccount(a_out.clone())));
+                                                this.confirm = Some((this.palette.tr_format("Unlink @{} from vault?", &[&a_out]), ConfirmAction::LogoutAccount(a_out.clone())));
                                                 cx.notify();
                                             }))),
                                     )
                             }))
                             .child(self.primary_btn("gh-login", Some(IconName::LogIn), p.tr("Link GitHub Account (Browser)"), cx.listener(|this, _, _, cx| {
-                                this.toast("Complete sign-in in your browser…", true, false, cx);
+                                this.toast(this.palette.tr("Complete sign-in in your browser…"), true, false, cx);
                                 this.run_git_op(cx, auth::login_browser, false, true);
                             })))
                             .child(
@@ -3159,11 +3169,11 @@ impl HyperGitView {
                         let sync_label = if p.look_active && self.cfg.sync_rustyfiles_theme {
                             format!("{} · {}%", p.active_theme_label, (p.text_scale * 100.0).round() as i32)
                         } else if syncing_rf {
-                            format!("Synced · {} · {}", p.active_theme_label, p.active_surface_label)
+                            p.tr_format("Synced · {} · {}", &[&p.active_theme_label, &p.active_surface_label])
                         } else if !p.rf_found {
-                            format!("Standalone · {} · {}", p.active_theme_label, p.active_surface_label)
+                            p.tr_format("Standalone · {} · {}", &[&p.active_theme_label, &p.active_surface_label])
                         } else {
-                            format!("Custom · {} · {}", p.active_theme_label, p.active_surface_label)
+                            p.tr_format("Custom · {} · {}", &[&p.active_theme_label, &p.active_surface_label])
                         };
                         let cur_surface = theme::normalize_surface(&self.cfg.glass_style);
                         let dark_active = p.is_oled || self.cfg.theme_override != "light";
@@ -3241,7 +3251,7 @@ impl HyperGitView {
                                                             config::save(&this.cfg);
                                                         }
                                                         this.reload_theme_now(Some(window), cx);
-                                                        this.toast("Deleted custom theme", true, false, cx);
+                                                        this.toast(this.palette.tr("Deleted custom theme"), true, false, cx);
                                                     }
                                                     Err(e) => this.toast(e, false, false, cx),
                                                 }
@@ -3285,7 +3295,7 @@ impl HyperGitView {
                                     )
                                     .child(self.chip_btn("sync-theme-now", Some(IconName::RefreshCw), p.tr("Refresh"), true, false, cx.listener(|this, _, window, cx| {
                                         this.reload_theme_now(Some(window), cx);
-                                        this.toast("Refreshed themes", true, false, cx);
+                                        this.toast(this.palette.tr("Refreshed themes"), true, false, cx);
                                     }))),
                             )
                             // Live Swatch Status Pill
@@ -3367,7 +3377,7 @@ impl HyperGitView {
                                     this.cfg.pure_black_notch = !this.cfg.pure_black_notch;
                                     config::save(&this.cfg);
                                     let label = if this.cfg.pure_black_notch { "Pure black notch enabled" } else { "Themed island restored" };
-                                    this.notify_toast(ToastKind::Info, label, "Hover or collapse to see the edge pill.", false, cx);
+                                    this.notify_toast(ToastKind::Info, this.palette.tr(label), this.palette.tr("Hover or collapse to see the edge pill."), false, cx);
                                     cx.notify();
                                 }),
                             ))
@@ -3575,7 +3585,7 @@ impl HyperGitView {
                                                         .when(disabled, |d| d.cursor_default())
                                                         .on_click(cx.listener(move |this, _, window, cx| {
                                                             if disabled {
-                                                                this.notify_toast(ToastKind::Info, "OLED is dark-only", "Switch to HyperGlass, Liquid, Obsidian, or Solid for Light mode.", false, cx);
+                                                                this.notify_toast(ToastKind::Info, this.palette.tr("OLED is dark-only"), this.palette.tr("Switch to HyperGlass, Liquid, Obsidian, or Solid for Light mode."), false, cx);
                                                                 return;
                                                             }
                                                             this.cfg.theme_override = val.into();
@@ -3906,7 +3916,7 @@ impl HyperGitView {
                                                                             this.theme_creator_open = false;
                                                                             this.theme_name_input.update(cx, |inp, cx| inp.set_value("", window, cx));
                                                                             this.reload_theme_now(Some(window), cx);
-                                                                            this.notify_toast(ToastKind::Success, "Custom theme saved!", r"6-token theme saved to %APPDATA%\hypergit	hemes", false, cx);
+                                                                            this.notify_toast(ToastKind::Success, this.palette.tr("Custom theme saved!"), this.palette.tr(r"6-token theme saved to %APPDATA%\hypergit	hemes"), false, cx);
                                                                         }
                                                                         Err(e) => this.toast(e, false, false, cx),
                                                                     }
@@ -3998,7 +4008,7 @@ impl HyperGitView {
                                                 this.cfg.motion_preset = val.into();
                                                 config::save(&this.cfg);
                                                 this.rig.set_motion_idx(ix, this.motion_preset());
-                                                this.toast(format!("Motion set to {lbl}"), true, false, cx);
+                                                this.toast(this.palette.tr_format("Motion set to {}", &[this.palette.tr(lbl)]), true, false, cx);
                                                 cx.notify();
                                             }))
                                             .child(p.tr(lbl))
@@ -4045,7 +4055,7 @@ impl HyperGitView {
                                 } else {
                                     "Touch the docked edge to peek & expand."
                                 };
-                                this.notify_toast(ToastKind::Info, msg, sub, false, cx);
+                                this.notify_toast(ToastKind::Info, this.palette.tr(msg), this.palette.tr(sub), false, cx);
                                 cx.notify();
                             })))
                             .when(autohide_sub_t > 0.02, |el| {
@@ -4088,7 +4098,7 @@ impl HyperGitView {
                                                         } else {
                                                             "Shows a subtle edge sliver while auto-hidden."
                                                         };
-                                                        this.notify_toast(ToastKind::Info, msg, sub, false, cx);
+                                                        this.notify_toast(ToastKind::Info, this.palette.tr(msg), this.palette.tr(sub), false, cx);
                                                         cx.notify();
                                                     }),
                                                 )),
@@ -4097,7 +4107,7 @@ impl HyperGitView {
                             })
                             .child(self.setting_toggle("set-auto", "Launch at Windows sign-in", None, autostart, t_auto, cx.listener(move |this, _, _, cx| {
                                 let ok = platform::set_autostart(!autostart);
-                                this.toast(if ok && !autostart { "Auto-start enabled" } else { "Auto-start disabled" }, ok, false, cx);
+                                this.toast(this.palette.tr(if ok && !autostart { "Auto-start enabled" } else { "Auto-start disabled" }), ok, false, cx);
                                 cx.notify();
                             })))
                             .child(self.setting_toggle(
@@ -4261,7 +4271,7 @@ impl HyperGitView {
             .git_status
             .as_ref()
             .map(|s| s.repo_root.clone())
-            .unwrap_or_else(|| if self.active_dir.is_empty() { "Tracking RustyFiles…".into() } else { self.active_dir.clone() });
+            .unwrap_or_else(|| if self.active_dir.is_empty() { p.tr("Tracking RustyFiles…").into() } else { self.active_dir.clone() });
         let total_changes = self.git_status.as_ref().map(|s| s.total_changes(self.cfg.show_untracked)).unwrap_or(0);
         let auth_warn = self.auth.gcm_available && (self.auth.global_override_store || !self.auth.using_manager);
 
@@ -4419,7 +4429,7 @@ impl HyperGitView {
                             .child(self.icon_btn("hdr-term", IconName::Terminal, p.text_dim, false, cx.listener(|this, _, _, cx| {
                                 let target = if !this.repo_root.is_empty() { this.repo_root.clone() } else { this.active_dir.clone() };
                                 if platform::open_terminal(&target) {
-                                    this.toast("Opened terminal", true, false, cx);
+                                    this.toast(this.palette.tr("Opened terminal"), true, false, cx);
                                 }
                             })))
                             .child(self.icon_btn(
@@ -4430,7 +4440,7 @@ impl HyperGitView {
                                 cx.listener(|this, _, _, cx| {
                                     this.cfg.pinned_open = !this.cfg.pinned_open;
                                     config::save(&this.cfg);
-                                    this.toast(if this.cfg.pinned_open { "Sidebar pinned open" } else { "Auto-collapse enabled" }, true, false, cx);
+                                    this.toast(this.palette.tr(if this.cfg.pinned_open { "Sidebar pinned open" } else { "Auto-collapse enabled" }), true, false, cx);
                                     cx.notify();
                                 }),
                             ))
@@ -4767,7 +4777,7 @@ impl HyperGitView {
                                             config::save(&this.cfg);
                                             this.repo_popover = false;
                                             this.rig.set_popover_open(false, this.motion_preset());
-                                            this.toast("Tracking active RustyFiles folder", true, false, cx);
+                                            this.toast(this.palette.tr("Tracking active RustyFiles folder"), true, false, cx);
                                             cx.spawn(async move |this, cx| {
                                                 let found = cx.background_executor().spawn(async move {
                                                     let mut tr = RustyFilesTracker::new();
@@ -4861,7 +4871,7 @@ impl HyperGitView {
                                     let rp_grp = rpath.clone();
                                     let active = rpath.eq_ignore_ascii_case(&self.repo_root);
                                     let has_grp = grp.is_some();
-                                    let grp_lbl = grp.unwrap_or_else(|| "+ Tag".into());
+                                    let grp_lbl = grp.unwrap_or_else(|| p.tr("+ Tag").into());
                                     let hov_tag = p.surface_active;
                                     let hov_tag_bdr = p.accent_border;
                                     div()
@@ -4893,7 +4903,7 @@ impl HyperGitView {
                                                 config::save(&this.cfg);
                                                 this.notify_toast(
                                                     ToastKind::Info,
-                                                    if now_pin { "Starred repository" } else { "Unstarred repository" },
+                                                    this.palette.tr(if now_pin { "Starred repository" } else { "Unstarred repository" }),
                                                     "",
                                                     false,
                                                     cx,

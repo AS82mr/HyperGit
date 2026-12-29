@@ -1,9 +1,12 @@
 //! Static UI messages only. Never translate Git commands, identifiers, file contents or user data.
 //! RustyFiles' existing palette language chooses the locale; unknown codes use English.
 
+pub fn is_korean(language: &str) -> bool {
+    language.trim().split(['-', '_']).next().unwrap_or_default().eq_ignore_ascii_case("ko")
+}
+
 pub fn tr<'a>(language: &str, source: &'a str) -> &'a str {
-    let language = language.trim().split(['-', '_']).next().unwrap_or_default();
-    if !language.eq_ignore_ascii_case("ko") { return source; }
+    if !is_korean(language) { return source; }
     match source {
         "Accent" => "강조 색",
         "Accounts" => "계정",
@@ -186,6 +189,82 @@ pub fn tr<'a>(language: &str, source: &'a str) -> &'a str {
         "Detected: {} · {} files" => "감지됨: {} · 파일 {}개",
         "Auto ({})" => "자동({})",
         "{} lines" => "{}줄",
+        "Docked to right edge" => "오른쪽 가장자리에 고정됨",
+        "Docked to left edge" => "왼쪽 가장자리에 고정됨",
+        "Docked to top Dynamic Island" => "위쪽 다이내믹 아일랜드에 고정됨",
+        "Floating circle mode" => "떠 있는 원형 모드",
+        "Drag the pill anytime to reposition." => "캡슐을 끌어 언제든 위치를 바꿀 수 있습니다.",
+        "Shipped to {}!" => "{}에 푸시했습니다!",
+        "All commits are live on remote." => "모든 커밋이 원격 저장소에 반영되었습니다.",
+        "Message needed" => "메시지가 필요함",
+        "Write a quick commit summary first." => "먼저 커밋 요약을 입력하세요.",
+        "Commit failed" => "커밋 실패",
+        "1 file" => "파일 1개",
+        "{} files" => "파일 {}개",
+        "Tree spotless · {} live on {}" => "작업 트리에 변경 없음 · {}이(가) {}에 반영됨",
+        "{} pushed · \"{}\"" => "{} 푸시됨 · \"{}\"",
+        "Committed — push failed" => "커밋 완료 — 푸시 실패",
+        "Amended cleanly · Nice session." => "커밋 수정 완료 · 작업 트리에 변경 없음",
+        "{} saved · Clean working tree!" => "{} 저장됨 · 작업 트리에 변경 없음!",
+        "Tree spotless!" => "작업 트리에 변경 사항 없음!",
+        "Commit amended!" => "커밋이 수정되었습니다!",
+        "Committed!" => "커밋되었습니다!",
+        "Published to Remote!" => "원격 저장소에 게시되었습니다!",
+        "Folder linked, committed & pushed upstream." => "폴더를 연결하고 커밋하여 업스트림에 푸시했습니다.",
+        "Open a valid folder first." => "먼저 유효한 폴더를 여세요.",
+        "Opened {} in browser" => "브라우저에서 {} 열림",
+        "Could not launch default browser." => "기본 브라우저를 실행할 수 없습니다.",
+        "No remote web URL" => "원격 웹 URL 없음",
+        "Add a GitHub/GitLab/Bitbucket origin remote first." => "먼저 GitHub, GitLab 또는 Bitbucket의 origin 원격 저장소를 추가하세요.",
+        "Discard ALL unstaged & untracked changes?" => "스테이징되지 않은 변경 사항과 추적되지 않은 파일을 모두 버리시겠습니까?",
+        "Discard {}?" => "{}의 변경 사항을 버리시겠습니까?",
+        "Undo last commit? (Changes stay staged)" => "마지막 커밋을 실행 취소하시겠습니까? (변경 사항은 스테이징된 상태로 유지됩니다)",
+        "Drop {}?" => "스태시 {}을(를) 삭제하시겠습니까?",
+        "Revert entire commit {}?" => "커밋 {} 전체를 되돌리시겠습니까?",
+        "Revert {} from {}?" => "파일 {}의 변경을 커밋 {} 기준으로 되돌리시겠습니까?",
+        "Back up & remove plaintext ~/.git-credentials?" => "평문 ~/.git-credentials를 백업하고 제거하시겠습니까?",
+        "Unlink @{} from vault?" => "보안 저장소에서 @{} 계정 연결을 해제하시겠습니까?",
+        "Complete sign-in in your browser…" => "브라우저에서 로그인을 완료하세요…",
+        "Deleted custom theme" => "사용자 지정 테마를 삭제했습니다",
+        "Refreshed themes" => "테마를 새로 고쳤습니다",
+        "Pure black notch enabled" => "순수 검정 노치를 사용합니다",
+        "Themed island restored" => "테마가 적용된 아일랜드를 복원했습니다",
+        "Hover or collapse to see the edge pill." => "가장자리 캡슐을 보려면 마우스를 올리거나 창을 접으세요.",
+        "OLED is dark-only" => "OLED는 어두운 모드만 지원합니다",
+        "Switch to HyperGlass, Liquid, Obsidian, or Solid for Light mode." => "밝은 모드를 사용하려면 HyperGlass, Liquid, Obsidian 또는 Solid로 전환하세요.",
+        "Custom theme saved!" => "사용자 지정 테마가 저장되었습니다!",
+        "6-token theme saved to %APPDATA%\\hypergit\themes" => "6개 디자인 토큰 테마를 %APPDATA%\\hypergit\themes에 저장했습니다",
+        "Motion set to {}" => "애니메이션을 {}(으)로 설정했습니다",
+        "Auto-hide enabled" => "자동 숨기기 켜짐",
+        "Auto-hide disabled" => "자동 숨기기 꺼짐",
+        "Completely hidden — hover screen edge or Ctrl+Alt+G." => "완전히 숨겨졌습니다. 화면 가장자리에 마우스를 올리거나 Ctrl+Alt+G를 누르세요.",
+        "Touch the docked edge to peek & expand." => "고정된 가장자리에 마우스를 올려 미리 보고 펼칠 수 있습니다.",
+        "Completely hidden when tucked" => "숨겨지면 완전히 보이지 않음",
+        "Thin edge line restored" => "가는 가장자리 선을 복원했습니다",
+        "Zero visible pixels — hover docked edge or press Ctrl+Alt+G." => "보이는 픽셀이 없습니다. 고정된 가장자리에 마우스를 올리거나 Ctrl+Alt+G를 누르세요.",
+        "Shows a subtle edge sliver while auto-hidden." => "자동으로 숨겨졌을 때 가는 가장자리 선을 표시합니다.",
+        "Auto-start enabled" => "자동 시작 켜짐",
+        "Auto-start disabled" => "자동 시작 꺼짐",
+        "Opened terminal" => "터미널 열림",
+        "Sidebar pinned open" => "사이드바 열린 상태로 고정됨",
+        "Auto-collapse enabled" => "자동 접기 켜짐",
+        "Tracking active RustyFiles folder" => "활성 RustyFiles 폴더를 따라가는 중",
+        "Starred repository" => "저장소를 즐겨찾기에 추가했습니다",
+        "Unstarred repository" => "저장소를 즐겨찾기에서 제거했습니다",
+        "Operation failed" => "작업 실패",
+        "Operation completed" => "작업 완료",
+        "Publish failed" => "게시 실패",
+        "Paste a valid Git remote URL (https://…, git@…, ssh://…) or local bare repo path." => "유효한 Git 원격 URL(https://…, git@…, ssh://…) 또는 로컬 베어 저장소 경로를 붙여넣으세요.",
+        "Synced · {} · {}" => "동기화됨 · {} · {}",
+        "Standalone · {} · {}" => "독립 테마 · {} · {}",
+        "Custom · {} · {}" => "사용자 지정 · {} · {}",
+        "Tracking RustyFiles…" => "RustyFiles 폴더 추적 중…",
+        "+ Tag" => "+ 태그",
+        "helper: {}" => "도우미: {}",
+        "none" => "없음",
+        "Auto" => "자동",
+        "General" => "일반",
+        "None" => "없음",
         "TOP · CENTER" => "상단 · 중앙",
         "TOP EDGE" => "상단 가장자리",
         "ORB" => "원형",
@@ -204,6 +283,16 @@ pub fn format(language: &str, template: &str, arguments: &[&str]) -> String {
         result.push_str(piece);
     }
     result
+}
+
+/// Korean summary with the original backend message kept byte-for-byte as detail.
+/// For other locales, retain the pre-localization title and empty detail.
+pub fn result_message(language: &str, ok: bool, diagnostic: String) -> (String, String) {
+    if is_korean(language) {
+        (tr(language, if ok { "Operation completed" } else { "Operation failed" }).to_string(), diagnostic)
+    } else {
+        (diagnostic, String::new())
+    }
 }
 
 #[cfg(test)]
@@ -226,6 +315,15 @@ mod tests {
         assert_eq!(format("ko-KR", "Stashes ({})", &["3"]), "스태시(3)");
         assert_eq!(format("en", "{} lines", &["3"]), "3 lines");
         assert_eq!(format("ko", "Detected: {} · {} files", &["name{}", "6"]), "감지됨: name{} · 파일 6개");
+    }
+
+    #[test]
+    fn result_summary_preserves_the_raw_diagnostic() {
+        let raw = r"fatal: C:\repo\file{}: permission denied".to_string();
+        assert_eq!(result_message("ko-KR", false, raw.clone()), ("작업 실패".to_string(), raw.clone()));
+        assert_eq!(result_message("ko", true, raw.clone()), ("작업 완료".to_string(), raw.clone()));
+        assert_eq!(result_message("en", false, raw.clone()), (raw, String::new()));
+        assert_eq!(format("ko", "Discard {}?", &["file{2}.rs"]), "file{2}.rs의 변경 사항을 버리시겠습니까?");
     }
 
 }
