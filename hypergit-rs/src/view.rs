@@ -121,6 +121,14 @@ enum ConfirmAction {
     LogoutAccount(String),
     ArchivePlaintext,
     DropStash(String),
+    ForcePushOverwrite { branch: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopoverKind {
+    None,
+    Repo,
+    Branch,
 }
 
 pub(crate) fn display_path(raw: &str) -> String {
@@ -321,6 +329,7 @@ pub struct HyperGitView {
     repo_popover_entered: bool,
     repo_popover_leave_since: Option<Instant>,
     branch_popover: bool,
+    last_popover: PopoverKind,
     confirm: Option<(String, ConfirmAction)>,
     toast: Option<Toast>,
     amend: bool,
@@ -485,6 +494,7 @@ impl HyperGitView {
             repo_popover_entered: false,
             repo_popover_leave_since: None,
             branch_popover: false,
+            last_popover: PopoverKind::None,
             confirm: None,
             toast: None,
             amend: false,
@@ -1033,6 +1043,18 @@ impl HyperGitView {
                 detail = title.clone();
             }
             match hint {
+                git::GitErrorHint::UnrelatedHistories => {
+                    title = self.palette.tr("Unrelated Git histories").into();
+                    if let Some(first) = raw_sub.lines().find(|l| !l.trim().is_empty()) {
+                        subtitle = first.trim().to_string();
+                    } else {
+                        subtitle = self.palette.tr("Local & remote share no common ancestor.").into();
+                    }
+                }
+                git::GitErrorHint::NoTrackingBranch => {
+                    title = self.palette.tr("Branch isn't linked to remote").into();
+                    subtitle = self.palette.tr("Sync with origin to set tracking and push.").into();
+                }
                 git::GitErrorHint::PushRejectedBehind => {
                     title = self.palette.tr("Push rejected — remote has newer commits").into();
                     subtitle = self.palette.tr("Pull & rebase remote changes, then push.").into();
@@ -1925,6 +1947,9 @@ impl HyperGitView {
             }
             ConfirmAction::DropStash(r) => {
                 self.run_git_op(cx, move || git::stash_drop(&root, &r), true, false);
+            }
+            ConfirmAction::ForcePushOverwrite { branch } => {
+                self.run_git_op(cx, move || git::force_push_overwrite(&root, &branch), true, false);
             }
         }
     }
@@ -4795,6 +4820,9 @@ impl HyperGitView {
                                 this.repo_popover_leave_since = None;
                                 this.branch_popover = false;
                                 let open = this.repo_popover;
+                                if open {
+                                    this.last_popover = PopoverKind::Repo;
+                                }
                                 this.rig.set_popover_open(open, this.motion_preset());
                                 if open {
                                     this.refresh_repo_summaries(cx);
@@ -4944,6 +4972,9 @@ impl HyperGitView {
                                     this.branch_popover = !this.branch_popover;
                                     this.repo_popover = false;
                                     let open = this.branch_popover;
+                                    if open {
+                                        this.last_popover = PopoverKind::Branch;
+                                    }
                                     this.rig.set_popover_open(open, this.motion_preset());
                                     if open {
                                         let r = this.repo_root.clone();
@@ -5086,8 +5117,10 @@ impl HyperGitView {
                     )
             })
             // Repo Organizer Popover (search, ★ stars/pins, group tags, + Publish!)
-            .when(self.repo_popover && pop_t > 0.02, |el| {
-                let y_off = 56.0 - 8.0 * (1.0 - pop_t.clamp(0.0, 1.0));
+            .when((self.repo_popover || self.last_popover == PopoverKind::Repo) && pop_t > 0.015, |el| {
+                let pt_clamped = pop_t.clamp(0.0, 1.0);
+                let y_off = 56.0 - 20.0 * (1.0 - pt_clamped);
+                let x_inset = 12.0 + 10.0 * (1.0 - pt_clamped);
                 let search_q = self.repo_search_input.read(cx).value().trim().to_ascii_lowercase();
                 let active_filter = self.repo_filter.clone();
                 let publish_target = if !self.repo_root.is_empty() {
@@ -5212,22 +5245,25 @@ impl HyperGitView {
                     c
                 };
 
+                let is_repo_open = self.repo_popover;
                 el.child(
                     div()
                         .id("repo-popover-card")
-                        .on_hover(cx.listener(|this, hovered: &bool, _, _| {
-                            if *hovered {
-                                this.repo_popover_entered = true;
-                                this.repo_popover_leave_since = None;
-                            } else if this.repo_popover_entered {
-                                this.repo_popover_leave_since = Some(Instant::now());
-                            }
-                        }))
+                        .when(is_repo_open, |d| {
+                            d.on_hover(cx.listener(|this, hovered: &bool, _, _| {
+                                if *hovered {
+                                    this.repo_popover_entered = true;
+                                    this.repo_popover_leave_since = None;
+                                } else if this.repo_popover_entered {
+                                    this.repo_popover_leave_since = Some(Instant::now());
+                                }
+                            }))
+                        })
                         .absolute()
-                        .left(px(12.0))
-                        .right(px(12.0))
+                        .left(px(x_inset))
+                        .right(px(x_inset))
                         .top(px(y_off))
-                        .opacity(pop_t.clamp(0.0, 1.0))
+                        .opacity(pt_clamped)
                         .p(px(10.0))
                         .rounded(px(15.0))
                         .bg(pop_bg)
@@ -5561,8 +5597,10 @@ impl HyperGitView {
                 )
             })
             // Branch Switcher Popover (animated spring bloom!)
-            .when(self.branch_popover && pop_t > 0.02, |el| {
-                let y_off = 104.0 - 8.0 * (1.0 - pop_t.clamp(0.0, 1.0));
+            .when((self.branch_popover || self.last_popover == PopoverKind::Branch) && pop_t > 0.015, |el| {
+                let pt_clamped = pop_t.clamp(0.0, 1.0);
+                let y_off = 104.0 - 18.0 * (1.0 - pt_clamped);
+                let x_inset = 12.0 + 10.0 * (1.0 - pt_clamped);
                 let pop_bg = {
                     let mut c = p.popover_bg;
                     c.a = c.a.max(0.95);
@@ -5572,10 +5610,10 @@ impl HyperGitView {
                 el.child(
                     div()
                         .absolute()
-                        .left(px(12.0))
-                        .right(px(12.0))
+                        .left(px(x_inset))
+                        .right(px(x_inset))
                         .top(px(y_off))
-                        .opacity(pop_t.clamp(0.0, 1.0))
+                        .opacity(pt_clamped)
                         .p(px(10.0))
                         .rounded(px(15.0))
                         .bg(pop_bg)
@@ -5829,7 +5867,36 @@ impl HyperGitView {
                                             .items_center()
                                             .flex_wrap()
                                             .gap(px(5.0))
-                                            .when(toast_hint == git::GitErrorHint::PushRejectedBehind && !root_for_act.is_empty(), |row| {
+                                            .when(toast_hint == git::GitErrorHint::UnrelatedHistories && !root_for_act.is_empty(), |row| {
+                                                let r_bak = root_for_act.clone();
+                                                let b_bak = branch_for_act.clone();
+                                                let b_ov = branch_for_act.clone();
+                                                let b_lbl = if branch_for_act.is_empty() || branch_for_act == "(detached)" {
+                                                    "local-backup".to_string()
+                                                } else {
+                                                    format!("{branch_for_act}-local")
+                                                };
+                                                row.child(self.chip_btn("toast-push-bak", Some(IconName::GitBranch), format!("Push to {b_lbl}"), true, false, cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let (r, b) = (r_bak.clone(), b_bak.clone());
+                                                    this.toast = None;
+                                                    this.rig.set_toast_visible(false, this.motion_preset());
+                                                    this.run_git_op(cx, move || git::push_to_backup_branch(&r, &b), true, false);
+                                                })))
+                                                .child(self.chip_btn("toast-overwrite-rem", Some(IconName::TriangleAlert), p.tr("Overwrite Remote"), false, true, cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let b = b_ov.clone();
+                                                    this.toast = None;
+                                                    this.rig.set_toast_visible(false, this.motion_preset());
+                                                    let bn = if b.is_empty() { "main".into() } else { b.clone() };
+                                                    this.confirm = Some((
+                                                        format!("Replace origin/{bn} with local {bn} (--force-with-lease)?"),
+                                                        ConfirmAction::ForcePushOverwrite { branch: bn },
+                                                    ));
+                                                    cx.notify();
+                                                })))
+                                            })
+                                            .when((toast_hint == git::GitErrorHint::PushRejectedBehind || toast_hint == git::GitErrorHint::NoTrackingBranch) && !root_for_act.is_empty(), |row| {
                                                 row.child(self.chip_btn("toast-pull-push", Some(IconName::GitPullRequest), p.tr("Pull & Push"), true, false, cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
                                                     let (r, b) = (r_rb.clone(), b_rb.clone());
@@ -5837,13 +5904,26 @@ impl HyperGitView {
                                                     this.rig.set_toast_visible(false, this.motion_preset());
                                                     this.run_git_op(cx, move || git::pull_rebase_and_push(&r, &b), false, false);
                                                 })))
-                                                .child(self.chip_btn("toast-pull-only", Some(IconName::ArrowDown), p.tr("Pull"), false, false, cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    let r = r_pl.clone();
-                                                    this.toast = None;
-                                                    this.rig.set_toast_visible(false, this.motion_preset());
-                                                    this.run_git_op(cx, move || git::pull(&r), false, false);
-                                                })))
+                                                .when(toast_hint == git::GitErrorHint::PushRejectedBehind, |r2| {
+                                                    r2.child(self.chip_btn("toast-pull-only", Some(IconName::ArrowDown), p.tr("Pull"), false, false, cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        let r = r_pl.clone();
+                                                        this.toast = None;
+                                                        this.rig.set_toast_visible(false, this.motion_preset());
+                                                        this.run_git_op(cx, move || git::pull(&r), false, false);
+                                                    })))
+                                                })
+                                                .when(toast_hint == git::GitErrorHint::NoTrackingBranch, |r2| {
+                                                    let r_pub = r_up.clone();
+                                                    let b_pub = b_up.clone();
+                                                    r2.child(self.chip_btn("toast-pub-tr", Some(IconName::Upload), p.tr("Publish Branch"), false, false, cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        let (r, b) = (r_pub.clone(), b_pub.clone());
+                                                        this.toast = None;
+                                                        this.rig.set_toast_visible(false, this.motion_preset());
+                                                        this.run_git_op(cx, move || git::push(&r, &b, true), false, false);
+                                                    })))
+                                                })
                                             })
                                             .when(toast_hint == git::GitErrorHint::NoUpstream && !root_for_act.is_empty(), |row| {
                                                 row.child(self.chip_btn("toast-pub-br", Some(IconName::Upload), p.tr("Publish Branch"), true, false, cx.listener(move |this, _, _, cx| {
@@ -5990,6 +6070,9 @@ impl Render for HyperGitView {
 
         if toast_t <= 0.01 && !self.rig.toast.is_moving() && self.rig.toast.target() == 0.0 {
             self.toast = None;
+        }
+        if !self.repo_popover && !self.branch_popover && pop_t <= 0.015 && !self.rig.popover.is_moving() {
+            self.last_popover = PopoverKind::None;
         }
 
         if was_island_moving && !self.rig.island_moving() {

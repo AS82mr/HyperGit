@@ -120,6 +120,8 @@ pub struct StashInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GitErrorHint {
     None,
+    UnrelatedHistories,
+    NoTrackingBranch,
     PushRejectedBehind,
     MergeConflict,
     AuthFailed,
@@ -129,7 +131,14 @@ pub enum GitErrorHint {
 
 pub fn classify_git_error(raw: &str) -> GitErrorHint {
     let low = raw.to_ascii_lowercase();
-    if low.contains("non-fast-forward")
+    if low.contains("unrelated histories") {
+        GitErrorHint::UnrelatedHistories
+    } else if low.contains("no tracking information")
+        || low.contains("specify which branch you want to rebase against")
+        || low.contains("specify which branch you want to merge with")
+    {
+        GitErrorHint::NoTrackingBranch
+    } else if low.contains("non-fast-forward")
         || low.contains("fetch first")
         || low.contains("tip of your current branch is behind")
         || low.contains("[rejected]")
@@ -571,16 +580,56 @@ pub fn commit(root: &str, message: &str, amend: bool) -> OpResult {
     to_op(run_git(&args, Some(root)), if amend { "Amended last commit" } else { "Committed changes" })
 }
 
+pub fn check_unrelated_history(root: &str, branch: &str) -> Option<(usize, usize)> {
+    let br = branch.trim();
+    if br.is_empty() || br == "(detached)" {
+        return None;
+    }
+    let remote_ref = format!("origin/{br}");
+    let has_remote = run_git(&["rev-parse", "--verify", &remote_ref], Some(root))
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_remote {
+        return None;
+    }
+    let has_base = run_git(&["merge-base", "HEAD", &remote_ref], Some(root))
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if has_base {
+        return None;
+    }
+    let loc = run_git(&["rev-list", "--count", "HEAD"], Some(root))
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let rem = run_git(&["rev-list", "--count", &remote_ref], Some(root))
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    Some((loc, rem))
+}
+
 pub fn push(root: &str, branch: &str, set_upstream: bool) -> OpResult {
+    let br = branch.trim();
     let has_up = run_git(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], Some(root))
         .map(|o| o.status.success())
         .unwrap_or(false);
-    let res = if set_upstream && !has_up && !branch.is_empty() && branch != "(detached)" {
-        run_git(&["push", "-u", "origin", branch], Some(root))
+    let res = if set_upstream && !has_up && !br.is_empty() && br != "(detached)" {
+        run_git(&["push", "-u", "origin", br], Some(root))
     } else {
         run_git(&["push"], Some(root))
     };
-    to_op(res, "Pushed to remote")
+    let mut op = to_op(res, "Pushed to remote");
+    if !op.ok && classify_git_error(&op.message) == GitErrorHint::PushRejectedBehind && !br.is_empty() && br != "(detached)" {
+        let _ = run_git(&["fetch", "origin", br], Some(root));
+        if let Some((loc, rem)) = check_unrelated_history(root, br) {
+            op.message = format!(
+                "Unrelated histories detected: local '{br}' ({loc} commits) and 'origin/{br}' ({rem} commits) share no common ancestor.\n\n{}",
+                op.message
+            );
+        }
+    }
+    op
 }
 
 pub fn pull(root: &str) -> OpResult {
@@ -588,16 +637,64 @@ pub fn pull(root: &str) -> OpResult {
 }
 
 pub fn pull_rebase_and_push(root: &str, branch: &str) -> OpResult {
+    let br = branch.trim();
+    if !br.is_empty() && br != "(detached)" {
+        let _ = run_git(&["fetch", "origin", br], Some(root));
+        if let Some((loc, rem)) = check_unrelated_history(root, br) {
+            return OpResult::err(
+                format!(
+                    "Refusing to rebase unrelated histories: local '{br}' ({loc} commits) and 'origin/{br}' ({rem} commits) share no common ancestor."
+                ),
+                false,
+            );
+        }
+        let rb = run_git(&["pull", "--rebase", "--autostash", "origin", br], Some(root));
+        let rb_res = to_op(rb, "Rebased onto remote");
+        if !rb_res.ok {
+            return rb_res;
+        }
+        let mut pr = push(root, br, true);
+        if pr.ok {
+            pr.message = "Rebased & pushed to remote.".into();
+        }
+        return pr;
+    }
     let rb = run_git(&["pull", "--rebase", "--autostash"], Some(root));
     let rb_res = to_op(rb, "Rebased onto remote");
     if !rb_res.ok {
         return rb_res;
     }
-    let mut pr = push(root, branch, false);
+    let mut pr = push(root, br, false);
     if pr.ok {
         pr.message = "Rebased & pushed to remote.".into();
     }
     pr
+}
+
+pub fn force_push_overwrite(root: &str, branch: &str) -> OpResult {
+    let br = branch.trim();
+    if br.is_empty() || br == "(detached)" {
+        return OpResult::err("Checkout a named branch before overwriting remote.", false);
+    }
+    let _ = run_git(&["fetch", "origin", br], Some(root));
+    to_op(
+        run_git(&["push", "-u", "--force-with-lease", "origin", br], Some(root)),
+        "Overwrote remote branch & linked upstream.",
+    )
+}
+
+pub fn push_to_backup_branch(root: &str, branch: &str) -> OpResult {
+    let br = branch.trim();
+    let target = if br.is_empty() || br == "(detached)" {
+        "local-backup".to_string()
+    } else {
+        format!("{br}-local")
+    };
+    let refspec = format!("HEAD:refs/heads/{target}");
+    to_op(
+        run_git(&["push", "-u", "origin", &refspec], Some(root)),
+        &format!("Pushed local commits safely to origin/{target}."),
+    )
 }
 
 pub fn fetch(root: &str) -> OpResult {
@@ -1585,5 +1682,71 @@ mod tests {
         assert_eq!(classify_git_error("CONFLICT (content): Merge conflict in src/app.rs"), GitErrorHint::MergeConflict);
         assert_eq!(classify_git_error("error: Your local changes to the following files would be overwritten by merge"), GitErrorHint::DirtyWorktree);
         assert_eq!(classify_git_error("something totally unknown"), GitErrorHint::None);
+        assert_eq!(
+            classify_git_error("Unrelated histories detected: local 'main' (25 commits) and 'origin/main' (5 commits) share no common ancestor."),
+            GitErrorHint::UnrelatedHistories
+        );
+        assert_eq!(
+            classify_git_error("There is no tracking information for the current branch. Please specify which branch you want to rebase against."),
+            GitErrorHint::NoTrackingBranch
+        );
+    }
+
+    #[test]
+    fn detects_unrelated_histories_and_recovers_via_backup_or_force_lease() {
+        let bare = make_temp_dir("unrel_bare");
+        let bare_s = bare.to_str().unwrap();
+        assert!(run_git(&["init", "--bare", "-b", "main"], Some(bare_s)).unwrap().status.success());
+
+        // Repo A populates origin/main with 1 root commit
+        let a = make_temp_dir("unrel_a");
+        let a_s = a.to_str().unwrap();
+        assert!(run_git(&["init", "-b", "main"], Some(a_s)).unwrap().status.success());
+        let _ = run_git(&["config", "user.name", "T"], Some(a_s));
+        let _ = run_git(&["config", "user.email", "t@e.com"], Some(a_s));
+        std::fs::write(a.join("remote.txt"), "remote\n").unwrap();
+        assert!(run_git(&["add", "."], Some(a_s)).unwrap().status.success());
+        assert!(run_git(&["commit", "-m", "remote root"], Some(a_s)).unwrap().status.success());
+        assert!(run_git(&["remote", "add", "origin", bare_s], Some(a_s)).unwrap().status.success());
+        assert!(run_git(&["push", "-u", "origin", "main"], Some(a_s)).unwrap().status.success());
+
+        // Repo B creates 2 unrelated local commits & points origin to bare
+        let b = make_temp_dir("unrel_b");
+        let b_s = b.to_str().unwrap();
+        assert!(run_git(&["init", "-b", "main"], Some(b_s)).unwrap().status.success());
+        let _ = run_git(&["config", "user.name", "T"], Some(b_s));
+        let _ = run_git(&["config", "user.email", "t@e.com"], Some(b_s));
+        std::fs::write(b.join("local.txt"), "one\n").unwrap();
+        assert!(run_git(&["add", "."], Some(b_s)).unwrap().status.success());
+        assert!(run_git(&["commit", "-m", "local root"], Some(b_s)).unwrap().status.success());
+        std::fs::write(b.join("local.txt"), "two\n").unwrap();
+        assert!(run_git(&["add", "."], Some(b_s)).unwrap().status.success());
+        assert!(run_git(&["commit", "-m", "local second"], Some(b_s)).unwrap().status.success());
+        assert!(run_git(&["remote", "add", "origin", bare_s], Some(b_s)).unwrap().status.success());
+
+        // 1. Push must diagnose UnrelatedHistories
+        let p_res = push(b_s, "main", true);
+        assert!(!p_res.ok);
+        assert_eq!(classify_git_error(&p_res.message), GitErrorHint::UnrelatedHistories, "msg={}", p_res.message);
+
+        // 2. Pull & Push must refuse cleanly with zero active rebase state
+        let prb = pull_rebase_and_push(b_s, "main");
+        assert!(!prb.ok);
+        assert_eq!(classify_git_error(&prb.message), GitErrorHint::UnrelatedHistories, "msg={}", prb.message);
+        assert!(!b.join(".git").join("rebase-merge").exists());
+
+        // 3. Safe backup push to origin/main-local succeeds
+        let bak = push_to_backup_branch(b_s, "main");
+        assert!(bak.ok, "backup push failed: {}", bak.message);
+        assert!(run_git(&["rev-parse", "--verify", "refs/heads/main-local"], Some(bare_s)).unwrap().status.success());
+
+        // 4. Force-with-lease overwrite succeeds cleanly
+        let ov = force_push_overwrite(b_s, "main");
+        assert!(ov.ok, "overwrite failed: {}", ov.message);
+        assert_eq!(check_unrelated_history(b_s, "main"), None);
+
+        let _ = std::fs::remove_dir_all(&bare);
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
     }
 }

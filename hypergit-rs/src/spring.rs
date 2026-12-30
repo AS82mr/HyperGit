@@ -231,7 +231,7 @@ impl IslandRig {
             tab_index: Motion::at(SpringSpec::new(34.0, 0.80), start_tab_idx),
             tab_fade: Motion::at(SpringSpec::new(36.0, 0.94), 1.0),
             tab_dir: 1.0,
-            popover: Motion::at(SpringSpec::new(36.0, 0.80), 0.0),
+            popover: Motion::at(SpringSpec::new(24.0, 0.80), 0.0),
             toast: Motion::at(SpringSpec::new(26.0, 0.68), 0.0),
             celebrate: Motion::at(SpringSpec::new(9.5, 0.78), 1.0),
             pill_flash: Motion::at(SpringSpec::critical(5.5), 0.0),
@@ -316,7 +316,12 @@ impl IslandRig {
 
     pub fn set_popover_open(&mut self, open: bool, preset: MotionPreset) {
         let now = self.now();
-        self.popover.set_target(if open { 1.0 } else { 0.0 }, now, preset != MotionPreset::Reduced);
+        let animate = preset != MotionPreset::Reduced;
+        if open {
+            self.popover.set_target_with(1.0, SpringSpec::new(24.0, 0.80), now, animate);
+        } else {
+            self.popover.set_target_with(0.0, SpringSpec::critical(34.0), now, animate);
+        }
     }
 
     pub fn set_toast_visible(&mut self, visible: bool, preset: MotionPreset) {
