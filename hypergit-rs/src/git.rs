@@ -131,6 +131,32 @@ pub fn run_git(args: &[&str], cwd: Option<&str>) -> std::io::Result<std::process
     cmd.output()
 }
 
+pub fn run_git_stdin(args: &[&str], cwd: Option<&str>, stdin_data: &str) -> std::io::Result<std::process::Output> {
+    use std::io::Write;
+    let mut cmd = Command::new(find_git_exe());
+    cmd.arg("-c")
+        .arg("core.quotepath=false")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .args(args)
+        .env("LC_ALL", "C.UTF-8")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(stdin_data.as_bytes())?;
+    }
+    child.wait_with_output()
+}
+
 fn to_op(res: std::io::Result<std::process::Output>, ok_msg: &str) -> OpResult {
     match res {
         Ok(out) => {
@@ -365,8 +391,12 @@ pub fn commit(root: &str, message: &str, amend: bool) -> OpResult {
         }
     }
     if !msg.is_empty() {
-        args.push("-m");
-        args.push(msg);
+        args.push("-F");
+        args.push("-");
+        return to_op(
+            run_git_stdin(&args, Some(root), msg),
+            if amend { "Amended last commit" } else { "Committed changes" },
+        );
     }
     to_op(run_git(&args, Some(root)), if amend { "Amended last commit" } else { "Committed changes" })
 }
@@ -1288,6 +1318,34 @@ mod tests {
         assert!(cdiff.contains("+one"), "unexpected commit diff: {cdiff}");
 
         assert!(!sentinel.exists(), "hostile core.fsmonitor or diff.external executed!");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn commit_preserves_multiline_body_with_bullets() {
+        let repo = make_temp_dir("multiline_commit");
+        let repo_s = repo.to_str().unwrap();
+        assert!(run_git(&["init", "-b", "main"], Some(repo_s)).unwrap().status.success());
+        let _ = run_git(&["config", "user.name", "HyperGit Test"], Some(repo_s));
+        let _ = run_git(&["config", "user.email", "test@example.com"], Some(repo_s));
+
+        std::fs::write(repo.join("notes.md"), "hello\n").unwrap();
+        let body = concat!(
+            "feat(npc): migrate LowerCity NPCs\n\n",
+            "- Add shared 20Hz infra\n",
+            "- Migrate Casino & Club services\n",
+            "- Quote check: \"hello\" & 'world'\n",
+            "- Slab transition <=0.62m\n",
+            "- Sync docs wiki"
+        );
+        let res = commit(repo_s, body, false);
+        assert!(res.ok, "commit failed: {}", res.message);
+
+        let log = run_git(&["log", "-1", "--format=%B"], Some(repo_s)).unwrap();
+        assert!(log.status.success());
+        let got = String::from_utf8_lossy(&log.stdout).replace("\r\n", "\n");
+        assert_eq!(got.trim(), body);
+
         let _ = std::fs::remove_dir_all(&repo);
     }
 }

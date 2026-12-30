@@ -571,6 +571,38 @@ pub mod platform {
         let _ = worker().send(WinCmd::InitPopup { hwnd: hwnd_raw, center_x, center_y, logical_w, logical_h, scale });
     }
 
+    /// Toggle a popup window between non-activating hold-preview mode and interactive pinned mode
+    /// so clicking, selecting/copying text, and pressing Esc / Ctrl+C work natively.
+    pub fn set_popup_interactive(hwnd_raw: isize, interactive: bool) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        unsafe {
+            let h = HWND(hwnd_raw as *mut _);
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+            let new_ex = if interactive {
+                ex & !WS_EX_NOACTIVATE.0
+            } else {
+                ex | WS_EX_NOACTIVATE.0
+            };
+            if new_ex != ex {
+                SetWindowLongPtrW(h, GWL_EXSTYLE, new_ex as isize);
+                let _ = SetWindowPos(
+                    h,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | if interactive { Default::default() } else { SWP_NOACTIVATE },
+                );
+            }
+            if interactive {
+                let _ = SetForegroundWindow(h);
+            }
+        }
+    }
+
     /// Configure a centered borderless topmost interactive modal (e.g. Publish / Link Repo wizard).
     /// Intentionally omits `WS_EX_NOACTIVATE` and calls `SetForegroundWindow` so text inputs
     /// accept keyboard typing and Ctrl+V paste natively.

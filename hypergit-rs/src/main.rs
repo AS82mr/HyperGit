@@ -139,6 +139,7 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             view::bind_keys(cx);
+            diff_popup::bind_keys(cx);
 
             let bounds = if let Some(d) = cx.displays().first() {
                 let b = d.bounds();
@@ -248,6 +249,7 @@ fn main() {
                 // 125 Hz (8ms) loop: drag-and-drop with magnetic edge snapping + hover pull + auto-collapse
                 let mut enter_since: Option<Instant> = None;
                 let mut leave_since: Option<Instant> = None;
+                let mut diff_leave_since: Option<Instant> = None;
                 let mut last_pull: f32 = 0.0;
                 let mut last_orb_hov: f32 = 0.0;
                 let mut last_drag_pt: (i32, i32) = (i32::MIN, i32::MIN);
@@ -272,14 +274,54 @@ fn main() {
                             let scale = window.scale_factor();
                             let lmb = win::platform::is_left_mouse_down();
 
-                            // ---- 0. Active Hold-to-Preview diff popup: release LMB anywhere to dismiss! ----
+                            // ---- 0. Active Hold-to-Preview / Pinned diff popup ----
+                            let mut over_pinned_diff = false;
                             if v.is_hold_preview_active() {
-                                if !lmb {
-                                    v.end_hold_preview(cx);
+                                v.sync_hold_popup_closed(cx);
+                            }
+                            if v.is_hold_preview_active() {
+                                let pinned = v.is_hold_popup_pinned(cx);
+                                let over_popup = v
+                                    .hold_popup_hwnd(cx)
+                                    .map(|ph| {
+                                        let (pl, pt, pr, pb) = win::platform::window_rect(ph);
+                                        let pad = (6.0 * scale).round() as i32;
+                                        pr > pl
+                                            && pb > pt
+                                            && cx_px >= pl - pad
+                                            && cx_px <= pr + pad
+                                            && cy_px >= pt - pad
+                                            && cy_px <= pb + pad
+                                    })
+                                    .unwrap_or(false);
+                                if !pinned {
+                                    if over_popup {
+                                        v.pin_hold_preview(cx);
+                                        diff_leave_since = None;
+                                    } else if !lmb {
+                                        v.end_hold_preview(cx);
+                                    }
+                                    enter_since = None;
+                                    leave_since = None;
+                                    return;
+                                } else {
+                                    over_pinned_diff = over_popup;
+                                    if v.cfg.diff_auto_unpin_on_leave {
+                                        if over_popup {
+                                            diff_leave_since = None;
+                                        } else {
+                                            let start = *diff_leave_since.get_or_insert(now);
+                                            if now.duration_since(start) >= Duration::from_millis(420) {
+                                                diff_leave_since = None;
+                                                v.end_hold_preview(cx);
+                                            }
+                                        }
+                                    } else {
+                                        diff_leave_since = None;
+                                    }
                                 }
-                                enter_since = None;
-                                leave_since = None;
-                                return;
+                            } else {
+                                diff_leave_since = None;
                             }
 
                             // ---- 0b. Active Liquid Glass magnifier slider drag ----
@@ -552,14 +594,29 @@ fn main() {
                             } else {
                                 // ---- 4. Expanded auto-collapse when cursor leaves ----
                                 enter_since = None;
-                                if v.cfg.pinned_open || v.interaction_locked(window, cx) || now < v.grace_until {
+                                if v.cfg.pinned_open || v.interaction_locked(window, cx) || now < v.grace_until || over_pinned_diff {
                                     leave_since = None;
                                 } else {
-                                    let pad = (18.0 * scale) as i32;
-                                    let inside = cx_px >= l - pad
-                                        && cx_px <= r + pad
-                                        && cy_px >= t - pad
-                                        && cy_px <= b + pad;
+                                    let panel_w = (414.0 * scale).round() as i32;
+                                    let edge_inset = (12.0 * scale).round() as i32;
+                                    let v_inset = (16.0 * scale).round() as i32;
+                                    let pad = (6.0 * scale).round() as i32;
+                                    let (pl, pt, pr, pb) = match v.cfg.dock() {
+                                        DockMode::Right => (r - edge_inset - panel_w, t + v_inset, r, b - v_inset),
+                                        DockMode::Left => (l, t + v_inset, l + edge_inset + panel_w, b - v_inset),
+                                        DockMode::Top => {
+                                            let cx = (l + r) / 2;
+                                            (cx - panel_w / 2, t, cx + panel_w / 2, b - v_inset)
+                                        }
+                                        DockMode::Float => {
+                                            let cx = (l + r) / 2;
+                                            (cx - panel_w / 2, t + v_inset, cx + panel_w / 2, b - v_inset)
+                                        }
+                                    };
+                                    let inside = cx_px >= pl - pad
+                                        && cx_px <= pr + pad
+                                        && cy_px >= pt - pad
+                                        && cy_px <= pb + pad;
                                     if inside {
                                         leave_since = None;
                                     } else {

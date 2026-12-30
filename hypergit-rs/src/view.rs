@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -16,7 +16,7 @@ use crate::hub_client::HubClient;
 use crate::i18n::ToastMessage;
 use crate::look::LookWatcher;
 use crate::publish_popup::{PUBLISH_H, PUBLISH_W, PublishRepoView};
-use crate::spring::{IslandRig, MotionPreset};
+use crate::spring::{IslandRig, Motion, MotionPreset, SpringSpec};
 use crate::theme::{self, CustomThemeDraft, Palette, ThemeEntry, ThemeSource, WindowMaterial};
 use crate::tracker::{RecentRepo, RustyFilesTracker};
 use crate::win::platform;
@@ -323,9 +323,16 @@ pub struct HyperGitView {
     confirm: Option<(String, ConfirmAction)>,
     toast: Option<Toast>,
     amend: bool,
+    commit_expanded: bool,
+    commit_body_focused: bool,
+    commit_body_t: Motion,
+    lang_picker_open: bool,
+    lang_picker_t: Motion,
     pending_clear_commit: bool,
+    pending_split_commit: Option<(String, String)>,
     pending_seed_identity: bool,
     pending_theme_sync: bool,
+    pending_sync_placeholders: bool,
     hold_preview_active: bool,
     hold_preview_gen: u64,
     hold_popup: Option<WindowHandle<HoldDiffView>>,
@@ -334,6 +341,7 @@ pub struct HyperGitView {
     repo_search_input: Entity<InputState>,
     repo_filter: String,
     commit_input: Entity<InputState>,
+    commit_body_input: Entity<TextareaState>,
     branch_input: Entity<InputState>,
     stash_input: Entity<InputState>,
     pat_user_input: Entity<InputState>,
@@ -372,6 +380,7 @@ impl HyperGitView {
 
         let repo_search_input = cx.new(|cx| InputState::new(window, cx).placeholder(palette.tr("Search repos, paths, groups…")));
         let commit_input = cx.new(|cx| InputState::new(window, cx).placeholder(palette.tr("Commit message (Ctrl+Enter)")));
+        let commit_body_input = cx.new(|cx| TextareaState::new(window, cx).placeholder(palette.tr("Commit body (optional, Enter for newline)")));
         let branch_input = cx.new(|cx| InputState::new(window, cx).placeholder(palette.tr("New branch name…")));
         let stash_input = cx.new(|cx| InputState::new(window, cx).placeholder(palette.tr("Optional stash label…")));
         let pat_user_input = cx.new(|cx| InputState::new(window, cx).placeholder(palette.tr("GitHub username")));
@@ -384,7 +393,24 @@ impl HyperGitView {
         let theme_bg_input = cx.new(|cx| InputState::new(window, cx).placeholder("#10141E"));
 
         let subs = vec![
-            cx.subscribe(&commit_input, |_this, _, _ev: &InputEvent, cx| {
+            cx.subscribe(&commit_input, |this, inp, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let raw = inp.read(cx).value().to_string();
+                    if raw.contains('\n') || raw.contains('\r') {
+                        let norm = raw.replace("\r\n", "\n").replace('\r', "\n");
+                        let mut lines = norm.splitn(2, '\n');
+                        let first = lines.next().unwrap_or_default().to_string();
+                        let rest = lines.next().unwrap_or_default().trim_start_matches('\n').to_string();
+                        this.pending_split_commit = Some((first, rest));
+                        if !this.commit_expanded {
+                            this.commit_expanded = true;
+                            this.commit_body_t.set_target(1.0, this.rig.now(), this.motion_preset() != MotionPreset::Reduced);
+                        }
+                    }
+                }
+                cx.notify();
+            }),
+            cx.subscribe(&commit_body_input, |_this, _, _ev: &InputEvent, cx| {
                 cx.notify();
             }),
             cx.subscribe(&repo_search_input, |_this, _, _ev: &InputEvent, cx| {
@@ -457,9 +483,16 @@ impl HyperGitView {
             confirm: None,
             toast: None,
             amend: false,
+            commit_expanded: false,
+            commit_body_focused: false,
+            commit_body_t: Motion::at(SpringSpec::new(28.0, 0.84), 0.0),
+            lang_picker_open: false,
+            lang_picker_t: Motion::at(SpringSpec::new(28.0, 0.85), 0.0),
             pending_clear_commit: false,
+            pending_split_commit: None,
             pending_seed_identity: false,
             pending_theme_sync: false,
+            pending_sync_placeholders: false,
             hold_preview_active: false,
             hold_preview_gen: 0,
             hold_popup: None,
@@ -467,6 +500,7 @@ impl HyperGitView {
             repo_search_input,
             repo_filter: "all".into(),
             commit_input,
+            commit_body_input,
             branch_input,
             stash_input,
             pat_user_input,
@@ -536,6 +570,25 @@ impl HyperGitView {
         if self.pending_clear_commit {
             self.pending_clear_commit = false;
             self.commit_input.update(cx, |inp, cx| inp.set_value("", window, cx));
+            self.commit_body_input.update(cx, |inp, cx| inp.set_value("", window, cx));
+            self.commit_expanded = false;
+            self.commit_body_t.set_target(0.0, self.rig.now(), self.motion_preset() != MotionPreset::Reduced);
+        }
+        if let Some((first, rest)) = self.pending_split_commit.take() {
+            self.commit_input.update(cx, |inp, cx| inp.set_value(first, window, cx));
+            let existing = self.commit_body_input.read(cx).value().to_string();
+            let merged = if existing.trim().is_empty() {
+                rest
+            } else if rest.is_empty() {
+                existing
+            } else {
+                format!("{existing}\n{rest}")
+            };
+            self.commit_body_input.update(cx, |inp, cx| inp.set_value(merged, window, cx));
+        }
+        if self.pending_sync_placeholders {
+            self.pending_sync_placeholders = false;
+            self.sync_input_placeholders(window, cx);
         }
         if self.pending_seed_identity {
             self.pending_seed_identity = false;
@@ -569,6 +622,7 @@ impl HyperGitView {
 
     pub fn interaction_locked(&self, window: &Window, cx: &App) -> bool {
         let any_input_focused = self.commit_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.commit_body_input.read(cx).focus_handle(cx).is_focused(window)
             || self.branch_input.read(cx).focus_handle(cx).is_focused(window)
             || self.stash_input.read(cx).focus_handle(cx).is_focused(window)
             || self.pat_user_input.read(cx).focus_handle(cx).is_focused(window)
@@ -900,20 +954,51 @@ impl HyperGitView {
         cx.notify();
     }
 
+    fn sync_input_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let p = &self.palette;
+        let rs = p.tr("Search repos, paths, groups…");
+        let cm = p.tr("Commit message (Ctrl+Enter)");
+        let cb = p.tr("Commit body (optional, Enter for newline)");
+        let br = p.tr("New branch name…");
+        let st = p.tr("Optional stash label…");
+        let pu = p.tr("GitHub username");
+        let pt = p.tr("ghp_… (encrypted vault)");
+        let tn = p.tr("Theme name (e.g. Ocean Dusk)");
+        self.repo_search_input.update(cx, |i, cx| i.set_placeholder(rs, window, cx));
+        self.commit_input.update(cx, |i, cx| i.set_placeholder(cm, window, cx));
+        self.commit_body_input.update(cx, |i, cx| i.set_placeholder(cb, window, cx));
+        self.branch_input.update(cx, |i, cx| i.set_placeholder(br, window, cx));
+        self.stash_input.update(cx, |i, cx| i.set_placeholder(st, window, cx));
+        self.pat_user_input.update(cx, |i, cx| i.set_placeholder(pu, window, cx));
+        self.pat_token_input.update(cx, |i, cx| i.set_placeholder(pt, window, cx));
+        self.theme_name_input.update(cx, |i, cx| i.set_placeholder(tn, window, cx));
+    }
+
     fn reload_theme_now(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         // Bump monotonic theme version so in-flight background polls can NEVER revert a user click!
         self.theme_version = self.theme_version.wrapping_add(1);
         let next = theme::load_palette(&self.cfg);
         self.available_themes = theme::list_all_themes(next.dark);
         let mode_changed = next.dark != self.applied_dark;
+        let lang_changed = next.language != self.palette.language;
         self.palette = next;
-        if mode_changed {
-            self.applied_dark = self.palette.dark;
-            if let Some(w) = window {
+        if let Some(w) = window {
+            if mode_changed {
+                self.applied_dark = self.palette.dark;
                 Self::apply_kit_theme(self.palette.dark, Some(w), cx);
                 self.pending_theme_sync = false;
-            } else {
+            }
+            if lang_changed {
+                self.sync_input_placeholders(w, cx);
+                self.pending_sync_placeholders = false;
+            }
+        } else {
+            if mode_changed {
+                self.applied_dark = self.palette.dark;
                 self.pending_theme_sync = true;
+            }
+            if lang_changed {
+                self.pending_sync_placeholders = true;
             }
         }
         cx.notify();
@@ -1052,6 +1137,9 @@ impl HyperGitView {
                         if v.theme_version == theme_ver {
                             v.available_themes = themes;
                             if pal != v.palette {
+                                if pal.language != v.palette.language {
+                                    v.pending_sync_placeholders = true;
+                                }
                                 v.palette = pal;
                                 v.pending_theme_sync = true;
                             }
@@ -1249,7 +1337,15 @@ impl HyperGitView {
         if root.is_empty() {
             return;
         }
-        let msg = self.commit_input.read(cx).value().to_string();
+        let subject = self.commit_input.read(cx).value().to_string();
+        let body = self.commit_body_input.read(cx).value().to_string();
+        let subj_trim = subject.trim();
+        let body_trim = body.trim_end();
+        let msg = if body_trim.trim().is_empty() {
+            subj_trim.to_string()
+        } else {
+            format!("{subj_trim}\n\n{body_trim}")
+        };
         let amend = self.amend;
         let branch = self.git_status.as_ref().map(|s| s.branch.clone()).unwrap_or_default();
         let staged_hint = self.git_status.as_ref().map(|s| {
@@ -1261,11 +1357,10 @@ impl HyperGitView {
             return;
         }
         let summary_short: String = {
-            let trimmed = msg.trim();
-            if trimmed.chars().count() > 38 {
-                format!("{}…", trimmed.chars().take(37).collect::<String>())
+            if subj_trim.chars().count() > 38 {
+                format!("{}…", subj_trim.chars().take(37).collect::<String>())
             } else {
-                trimmed.to_string()
+                subj_trim.to_string()
             }
         };
         let include_untr = self.cfg.show_untracked;
@@ -1455,6 +1550,33 @@ impl HyperGitView {
         self.hold_preview_active
     }
 
+    pub fn hold_popup_hwnd(&self, cx: &App) -> Option<isize> {
+        self.hold_popup.as_ref().and_then(|h| h.read_with(cx, |v, _| v.hwnd()).ok())
+    }
+
+    pub fn is_hold_popup_pinned(&self, cx: &App) -> bool {
+        self.hold_popup.as_ref().and_then(|h| h.read_with(cx, |v, _| v.is_pinned()).ok()).unwrap_or(false)
+    }
+
+    pub fn pin_hold_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref handle) = self.hold_popup {
+            let _ = handle.update(cx, |v, window, cx| v.set_pinned(true, window, cx));
+        }
+    }
+
+    pub fn sync_hold_popup_closed(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref handle) = self.hold_popup {
+            let closed = handle
+                .read_with(cx, |v, _| v.is_closing())
+                .unwrap_or(true);
+            if closed {
+                self.hold_popup = None;
+                self.hold_preview_active = false;
+                cx.notify();
+            }
+        }
+    }
+
     pub fn end_hold_preview(&mut self, cx: &mut Context<Self>) {
         if !self.hold_preview_active && self.hold_popup.is_none() {
             return;
@@ -1520,7 +1642,7 @@ impl HyperGitView {
             let sc = window.scale_factor();
             window.set_background_appearance(WindowBackgroundAppearance::Transparent);
             platform::init_popup_async(hwnd_raw, cur_x, cur_y, lw, lh, sc);
-            cx.new(|_| HoldDiffView::new(hwnd_raw, title, badge, subtitle, pal, reduced))
+            cx.new(|cx| HoldDiffView::new(hwnd_raw, title, badge, subtitle, pal, reduced, cx))
         });
 
         cx.spawn(async move |this, cx| {
@@ -2025,7 +2147,7 @@ impl HyperGitView {
         }
     }
 
-    fn render_changes_tab(&self, commit_focused: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_changes_tab(&mut self, commit_focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette.clone();
         let Some(ref st) = self.git_status else {
             let title = if self.loading_repo {
@@ -2192,8 +2314,14 @@ impl HyperGitView {
                         .child(div().text_size(p.fs(11.0)).text_color(p.text).child(p.tr_format("{} in progress — resolve conflicts first.", &[&st.in_progress.to_uppercase()]))),
                 )
             })
-            // Commit Composer (fixed at top, never scrolls away!)
-            .child(
+            // Commit Composer (fixed at top, never scrolls away; expandable multi-line body!)
+            .child({
+                let now_c = self.rig.now();
+                let body_t = self.commit_body_t.sample(now_c).clamp(0.0, 1.0);
+                let subj_len = self.commit_input.read(cx).value().chars().count();
+                let body_non_empty = !self.commit_body_input.read(cx).value().trim().is_empty();
+                let body_focused = self.commit_body_focused;
+                let expand_on = self.commit_expanded || body_non_empty;
                 div()
                     .flex_shrink_0()
                     .flex()
@@ -2212,9 +2340,40 @@ impl HyperGitView {
                             .bg(p.input_bg)
                             .px(px(2.0))
                             .py(px(2.0))
+                            .flex()
+                            .items_center()
                             .hover(|s| if commit_focused { s } else { s.border_color(p.border_strong) })
-                            .child(Input::new(&self.commit_input).appearance(false)),
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.commit_input).appearance(false)))
+                            .when(self.commit_expanded && subj_len > 0, |r| {
+                                r.child(
+                                    div()
+                                        .pr(px(7.0))
+                                        .text_size(p.fs(9.6))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if subj_len > 72 { p.warn } else { p.text_muted })
+                                        .child(format!("{subj_len}/72")),
+                                )
+                            }),
                     )
+                    .when(body_t > 0.02, |col| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .max_h(px(124.0 * body_t))
+                                .opacity(body_t)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .rounded(px(10.0))
+                                        .border_1()
+                                        .border_color(if body_focused { p.accent } else { p.border })
+                                        .bg(p.input_bg)
+                                        .px(px(2.0))
+                                        .py(px(2.0))
+                                        .child(Textarea::new(&self.commit_body_input).h(px(114.0)).appearance(false)),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -2222,33 +2381,52 @@ impl HyperGitView {
                             .justify_between()
                             .child(
                                 div()
-                                    .id("chk-amend")
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
-                                    .px(px(4.0))
-                                    .py(px(3.0))
-                                    .rounded(px(7.0))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(p.surface_hover))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.amend = !this.amend;
-                                        cx.notify();
-                                    }))
+                                    .gap(px(4.0))
                                     .child(
                                         div()
-                                            .w(px(15.0))
-                                            .h(px(15.0))
-                                            .rounded(px(4.5))
-                                            .border_1()
-                                            .border_color(if amend { p.accent } else { p.border_strong })
-                                            .bg(if amend { p.accent } else { Hsla::from(rgba(0)) })
+                                            .id("chk-amend")
                                             .flex()
                                             .items_center()
-                                            .justify_center()
-                                            .when(amend, |el| el.child(vec_icon(IconName::Check, 10.5, p.accent_fg))),
+                                            .gap(px(6.0))
+                                            .px(px(4.0))
+                                            .py(px(3.0))
+                                            .rounded(px(7.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(p.surface_hover))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.amend = !this.amend;
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .w(px(15.0))
+                                                    .h(px(15.0))
+                                                    .rounded(px(4.5))
+                                                    .border_1()
+                                                    .border_color(if amend { p.accent } else { p.border_strong })
+                                                    .bg(if amend { p.accent } else { Hsla::from(rgba(0)) })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .when(amend, |el| el.child(vec_icon(IconName::Check, 10.5, p.accent_fg))),
+                                            )
+                                            .child(div().text_size(p.fs(11.2)).text_color(p.text_dim).child(p.tr("Amend"))),
                                     )
-                                    .child(div().text_size(p.fs(11.2)).text_color(p.text_dim).child(p.tr("Amend"))),
+                                    .child(self.chip_btn(
+                                        "btn-toggle-body",
+                                        Some(IconName::FileText),
+                                        p.tr("Body"),
+                                        expand_on,
+                                        false,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.commit_expanded = !this.commit_expanded;
+                                            let tgt = if this.commit_expanded { 1.0 } else { 0.0 };
+                                            this.commit_body_t.set_target(tgt, this.rig.now(), this.motion_preset() != MotionPreset::Reduced);
+                                            cx.notify();
+                                        }),
+                                    )),
                             )
                             .child(
                                 div()
@@ -2269,8 +2447,8 @@ impl HyperGitView {
                                         })))
                                     }),
                             ),
-                    ),
-            )
+                    )
+            })
             // True 240Hz Virtualized File List (`uniform_list`) — zero lag even on 3,500 files!
             .when(row_count > 0, |el| {
                 el.child(
@@ -3138,6 +3316,7 @@ impl HyperGitView {
         let t_hub = self.rig.sample_toggle("set-dcislands-hub", self.cfg.sync_dcislands_hub, preset, now);
         let t_untr = self.rig.sample_toggle("set-untr", self.cfg.show_untracked, preset, now);
         let t_conf = self.rig.sample_toggle("set-conf", self.cfg.confirm_discard, preset, now);
+        let t_diff_unpin = self.rig.sample_toggle("set-diff-unpin", self.cfg.diff_auto_unpin_on_leave, preset, now);
         let t_up = self.rig.sample_toggle("set-up", self.cfg.default_push_set_upstream, preset, now);
 
         let p = self.palette.clone();
@@ -4012,6 +4191,128 @@ impl HyperGitView {
                                     })),
                             )
                     })
+                    // ---- LANGUAGE SLIDEDOWN PICKER (10 locales, Auto/RustyFiles override) ----
+                    .child({
+                        let lang_t = self.lang_picker_t.sample(now).clamp(0.0, 1.0);
+                        let cur_opt = self.cfg.language_override.clone();
+                        let cur_lbl = crate::i18n::option_label(&cur_opt);
+                        let hov_lang = p.surface_hover;
+                        div()
+                            .p(px(11.0))
+                            .rounded(px(14.0))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("btn-lang-slidedown")
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.lang_picker_open = !this.lang_picker_open;
+                                        let tgt = if this.lang_picker_open { 1.0 } else { 0.0 };
+                                        this.lang_picker_t.set_target(tgt, this.rig.now(), this.motion_preset() != MotionPreset::Reduced);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.0))
+                                            .child(vec_icon(IconName::Globe, 13.5, p.accent))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(div().text_size(p.fs(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(p.tr("Language")))
+                                                    .child(div().text_size(p.fs(9.6)).text_color(p.text_muted).truncate().child(p.tr("Follow RustyFiles or choose a language override"))),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .h(px(26.0))
+                                            .px(px(8.5))
+                                            .rounded(px(8.0))
+                                            .bg(p.input_bg)
+                                            .border_1()
+                                            .border_color(if self.lang_picker_open { p.accent } else { p.border })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .hover(move |s| s.bg(hov_lang))
+                                            .child(div().text_size(p.fs(10.2)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(cur_lbl))
+                                            .child(vec_icon(if self.lang_picker_open { IconName::ChevronUp } else { IconName::ChevronDown }, 11.5, p.text_dim)),
+                                    ),
+                            )
+                            .when(lang_t > 0.02, |card| {
+                                card.child(
+                                    div()
+                                        .w_full()
+                                        .max_h(px(210.0 * lang_t))
+                                        .opacity(lang_t)
+                                        .overflow_hidden()
+                                        .pt(px(4.0))
+                                        .border_t_1()
+                                        .border_color(p.border)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(5.0))
+                                                .children(crate::i18n::LANGUAGE_OPTIONS.iter().map(|(code, label)| {
+                                                    let active = cur_opt.eq_ignore_ascii_case(code)
+                                                        || (cur_opt.is_empty() && *code == "auto");
+                                                    let code_s = (*code).to_string();
+                                                    let lbl_s = *label;
+                                                    let hov = p.surface_hover;
+                                                    div()
+                                                        .id(ElementId::Name(format!("lang-opt-{code}").into()))
+                                                        .w(px(178.0))
+                                                        .h(px(28.0))
+                                                        .px(px(8.5))
+                                                        .rounded(px(8.0))
+                                                        .bg(if active { p.accent_soft } else { p.input_bg })
+                                                        .border_1()
+                                                        .border_color(if active { p.accent } else { p.border })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .cursor_pointer()
+                                                        .hover(move |s| if active { s } else { s.bg(hov) })
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            this.cfg.language_override = code_s.clone();
+                                                            config::save(&this.cfg);
+                                                            this.lang_picker_open = false;
+                                                            this.lang_picker_t.set_target(0.0, this.rig.now(), this.motion_preset() != MotionPreset::Reduced);
+                                                            this.reload_theme_now(Some(window), cx);
+                                                            let msg = this.palette.tr_format("Language set to {}", &[lbl_s]);
+                                                            this.toast(ToastMessage::Ui(msg), true, false, cx);
+                                                        }))
+                                                        .child(
+                                                            div()
+                                                                .text_size(p.fs(10.2))
+                                                                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                                                .text_color(if active { p.accent } else { p.text_dim })
+                                                                .truncate()
+                                                                .child(lbl_s),
+                                                        )
+                                                        .when(active, |r| r.child(vec_icon(IconName::Check, 11.0, p.accent)))
+                                                })),
+                                        ),
+                                )
+                            })
+                    })
                     // ---- TRACKING & BEHAVIOR ----
                     .child({
                         let dock_slot_w = (seg_w - 2.0) / 4.0;
@@ -4141,6 +4442,18 @@ impl HyperGitView {
                                 config::save(&this.cfg);
                                 cx.notify();
                             })))
+                            .child(self.setting_toggle(
+                                "set-diff-unpin",
+                                "Auto-unpin diff when cursor leaves",
+                                Some("Automatically close pinned diff preview once mouse moves away"),
+                                self.cfg.diff_auto_unpin_on_leave,
+                                t_diff_unpin,
+                                cx.listener(|this, _, _, cx| {
+                                    this.cfg.diff_auto_unpin_on_leave = !this.cfg.diff_auto_unpin_on_leave;
+                                    config::save(&this.cfg);
+                                    cx.notify();
+                                }),
+                            ))
                             .child(self.setting_toggle("set-up", "Auto-set upstream on first push", None, self.cfg.default_push_set_upstream, t_up, cx.listener(|this, _, _, cx| {
                                 this.cfg.default_push_set_upstream = !this.cfg.default_push_set_upstream;
                                 config::save(&this.cfg);
@@ -5383,6 +5696,7 @@ impl Render for HyperGitView {
         let dock = self.cfg.dock();
         let total = self.git_status.as_ref().map(|s| s.total_changes(self.cfg.show_untracked)).unwrap_or(0);
         let commit_focused = self.commit_input.read(cx).focus_handle(cx).is_focused(window);
+        self.commit_body_focused = self.commit_body_input.read(cx).focus_handle(cx).is_focused(window);
         let status_dot = if flash_t > 0.15 { p.ok } else if self.busy { p.accent } else if total > 0 { p.warn } else { p.ok };
 
         let mut root = div()
@@ -5857,7 +6171,7 @@ impl Render for HyperGitView {
 
         // Check AFTER render_panel/render_settings_tab/render_history_tab so newly toggled
         // switches and newly clicked commit accordions kick off 240Hz frames on frame 0!
-        if self.rig.any_moving() || self.toast.is_some() {
+        if self.rig.any_moving() || self.commit_body_t.is_moving() || self.lang_picker_t.is_moving() || self.toast.is_some() {
             self.anim_frames += 1;
             window.request_animation_frame();
         }

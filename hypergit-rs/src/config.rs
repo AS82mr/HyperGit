@@ -151,6 +151,8 @@ pub struct Config {
     pub default_push_set_upstream: bool,
     pub show_untracked: bool,
     pub confirm_discard: bool,
+    pub diff_auto_unpin_on_leave: bool,
+    pub language_override: String, // "auto" | "en" | "ko" | "es" | "fr" | "de" | "zh" | "ja" | "pt" | "tr" | "ru"
     #[serde(default = "default_true_hub")]
     pub sync_dcislands_hub: bool,
     pub pre_sync_theme_pick: String,
@@ -193,6 +195,8 @@ impl Default for Config {
             default_push_set_upstream: true,
             show_untracked: true,
             confirm_discard: true,
+            diff_auto_unpin_on_leave: false,
+            language_override: "auto".into(),
             sync_dcislands_hub: true,
             pre_sync_theme_pick: String::new(),
             pre_sync_theme_override: String::new(),

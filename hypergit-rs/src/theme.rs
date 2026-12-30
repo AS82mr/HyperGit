@@ -773,7 +773,9 @@ fn palette_from_look(cfg: &Config, lf: &LookFile) -> Palette {
     } else {
         1.0
     };
-    let language = if !lf.language.trim().is_empty() {
+    let language = if !cfg.language_override.trim().is_empty() && !cfg.language_override.eq_ignore_ascii_case("auto") {
+        cfg.language_override.trim().to_string()
+    } else if !lf.language.trim().is_empty() {
         lf.language.trim().to_string()
     } else {
         look::cli_look().lang.unwrap_or_else(|| "en".into())
@@ -1101,7 +1103,11 @@ pub fn load_palette_with_look(cfg: &Config, look_file: Option<&LookFile>) -> Pal
     let mut cli_black = false;
 
     let cli = look::cli_look();
-    let cli_lang = cli.lang.unwrap_or_else(|| "en".into());
+    let cli_lang = if !cfg.language_override.trim().is_empty() && !cfg.language_override.eq_ignore_ascii_case("auto") {
+        cfg.language_override.trim().to_string()
+    } else {
+        cli.lang.unwrap_or_else(|| "en".into())
+    };
 
     let settings_path = rustyfiles_dir().join("settings.toml");
     if settings_path.is_file() {

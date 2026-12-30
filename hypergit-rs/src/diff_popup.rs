@@ -1,10 +1,11 @@
 //! 240 Hz center-screen floating Hold-to-Preview diff popup.
 //!
 //! Opens with a non-activating `WS_EX_NOACTIVATE` borderless popup centered on the active monitor
-//! so holding a file's Diff button blooms open a crisp scrollable diff inspector and releasing the
-//! mouse button anywhere on screen smoothly dissolves it away.
+//! so holding a file's Diff button blooms open a crisp scrollable diff inspector. Moving the
+//! cursor onto the popup automatically pins it in interactive mode so users can scroll, click
+//! lines to copy, copy the full diff (`Ctrl+C`), or dismiss with `Esc` / unpin.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -19,6 +20,15 @@ pub const POPUP_H: f32 = 540.0;
 const HEADER_H: f32 = 54.0;
 const FOOTER_H: f32 = 30.0;
 const LINE_H: f32 = 19.0;
+
+actions!(hypergit_diff_popup, [CloseDiffPopup, CopyDiffPopup]);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("escape", CloseDiffPopup, Some("HyperGitDiffPopup")),
+        KeyBinding::new("ctrl-c", CopyDiffPopup, Some("HyperGitDiffPopup")),
+    ]);
+}
 
 pub struct HoldDiffView {
     hwnd: isize,
@@ -36,6 +46,10 @@ pub struct HoldDiffView {
     open_anim: Motion,
     closing: bool,
     reduced: bool,
+    pinned: bool,
+    focus_handle: FocusHandle,
+    selected_line: Option<usize>,
+    copied_banner: Option<(Instant, String)>,
 }
 
 impl HoldDiffView {
@@ -46,6 +60,7 @@ impl HoldDiffView {
         subtitle: String,
         palette: Palette,
         reduced: bool,
+        cx: &mut Context<Self>,
     ) -> Self {
         let mut open_anim = Motion::at(SpringSpec::new(32.0, 0.82), if reduced { 1.0 } else { 0.0 });
         if !reduced {
@@ -67,6 +82,37 @@ impl HoldDiffView {
             open_anim,
             closing: false,
             reduced,
+            pinned: false,
+            focus_handle: cx.focus_handle(),
+            selected_line: None,
+            copied_banner: None,
+        }
+    }
+
+    pub fn hwnd(&self) -> isize {
+        self.hwnd
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.closing
+    }
+
+    pub fn set_pinned(&mut self, pinned: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        if pinned && !self.pinned {
+            self.pinned = true;
+            platform::set_popup_interactive(self.hwnd, true);
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        } else if !pinned && self.pinned {
+            self.pinned = false;
+            self.begin_close(cx);
         }
     }
 
@@ -86,6 +132,13 @@ impl HoldDiffView {
         self.loading = false;
         self.scroll_y = 0.0;
         self.scroll_target = 0.0;
+        self.selected_line = None;
+        cx.notify();
+    }
+
+    fn copy_text(&mut self, text: String, label: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied_banner = Some((Instant::now(), label));
         cx.notify();
     }
 
@@ -112,6 +165,7 @@ impl HoldDiffView {
             return;
         }
         self.closing = true;
+        self.pinned = false;
         let now = self.epoch.elapsed().as_secs_f64();
         self.open_anim.set_target_with(0.0, SpringSpec::critical(52.0), now, !self.reduced);
         cx.notify();
@@ -138,7 +192,18 @@ impl Render for HoldDiffView {
             false
         };
 
-        if self.open_anim.is_moving() || scrolling {
+        let copied_msg = if let Some((ts, ref msg)) = self.copied_banner {
+            if ts.elapsed() < Duration::from_millis(1600) {
+                Some(msg.clone())
+            } else {
+                self.copied_banner = None;
+                None
+            }
+        } else {
+            None
+        };
+
+        if self.open_anim.is_moving() || scrolling || copied_msg.is_some() {
             window.request_animation_frame();
         }
 
@@ -190,8 +255,29 @@ impl Render for HoldDiffView {
         let thumb_h = (track_h * thumb_ratio).max(22.0);
         let scroll_frac = if max_s > 0.5 { (clamped_scroll / max_s).clamp(0.0, 1.0) } else { 0.0 };
         let thumb_top = 5.0 + (track_h - thumb_h) * scroll_frac;
+        let pinned = self.pinned;
+        let has_lines = !self.loading && !self.lines.is_empty();
 
         let mut root = div()
+            .key_context("HyperGitDiffPopup")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &CloseDiffPopup, _, cx| {
+                this.begin_close(cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopyDiffPopup, _, cx| {
+                if !this.lines.is_empty() {
+                    let (txt, lbl) = if let Some(idx) = this.selected_line {
+                        if let Some(ln) = this.lines.get(idx) {
+                            (ln.clone(), this.palette.tr("Line copied").to_string())
+                        } else {
+                            (this.lines.join("\n"), this.palette.tr("Copied!").to_string())
+                        }
+                    } else {
+                        (this.lines.join("\n"), this.palette.tr("Copied!").to_string())
+                    };
+                    this.copy_text(txt, lbl, cx);
+                }
+            }))
             .size_full()
             .bg(Hsla::from(rgba(0)))
             .flex()
@@ -214,7 +300,7 @@ impl Render for HoldDiffView {
                 .rounded(px(22.0))
                 .bg(card_bg)
                 .border_1()
-                .border_color(p.border_strong)
+                .border_color(if pinned { p.accent_border } else { p.border_strong })
                 .shadow_lg()
                 .overflow_hidden()
                 .relative()
@@ -311,7 +397,7 @@ impl Render for HoldDiffView {
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(10.5))
+                                                .text_size(p.fs(10.5))
                                                 .text_color(p.text_muted)
                                                 .truncate()
                                                 .child(self.subtitle.clone()),
@@ -323,7 +409,7 @@ impl Render for HoldDiffView {
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(5.0))
                                 .when(!self.loading && (self.added > 0 || self.removed > 0), |el| {
                                     el.child(
                                         div()
@@ -347,10 +433,106 @@ impl Render for HoldDiffView {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(format!("-{}", self.removed)),
                                     )
+                                })
+                                .when(has_lines, |el| {
+                                    let is_copied = copied_msg.is_some();
+                                    let hov = p.surface_hover;
+                                    el.child(
+                                        div()
+                                            .id("dp-copy-all")
+                                            .h(px(24.0))
+                                            .px(px(8.0))
+                                            .rounded(px(7.5))
+                                            .bg(if is_copied { p.ok_bg } else { p.surface })
+                                            .border_1()
+                                            .border_color(if is_copied { p.ok } else { p.border })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.5))
+                                            .cursor_pointer()
+                                            .hover(move |s| if is_copied { s } else { s.bg(hov) })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let all = this.lines.join("\n");
+                                                let lbl = this.palette.tr("Copied!").to_string();
+                                                this.copy_text(all, lbl, cx);
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path(if is_copied { IconName::Check.path() } else { IconName::Copy.path() })
+                                                    .size(px(11.0))
+                                                    .text_color(if is_copied { p.ok } else { p.text_dim }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(p.fs(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if is_copied { p.ok } else { p.text_dim })
+                                                    .child(if is_copied { p.tr("Copied!") } else { p.tr("Copy") }),
+                                            ),
+                                    )
+                                })
+                                .child({
+                                    let hov = p.surface_hover;
+                                    div()
+                                        .id("dp-pin")
+                                        .h(px(24.0))
+                                        .px(px(8.5))
+                                        .rounded(px(7.5))
+                                        .bg(if pinned { p.accent_soft } else { p.surface })
+                                        .border_1()
+                                        .border_color(if pinned { p.accent } else { p.border })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.5))
+                                        .cursor_pointer()
+                                        .hover(move |s| if pinned { s } else { s.bg(hov) })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.set_pinned(!this.pinned, window, cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(if pinned { IconName::Pin.path() } else { IconName::PinOff.path() })
+                                                .size(px(11.0))
+                                                .text_color(if pinned { p.accent } else { p.text_dim }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(p.fs(10.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if pinned { p.accent } else { p.text_dim })
+                                                .child(if pinned { p.tr("Pinned") } else { p.tr("Pin") }),
+                                        )
+                                })
+                                .when(pinned, |el| {
+                                    let hov = p.surface_hover;
+                                    el.child(
+                                        div()
+                                            .id("dp-close")
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .rounded(px(7.5))
+                                            .bg(p.surface)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(hov))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.begin_close(cx);
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path(IconName::X.path())
+                                                    .size(px(12.0))
+                                                    .text_color(p.text_dim),
+                                            ),
+                                    )
                                 }),
                         ),
                 )
-                // Virtualized Scrollable Diff Viewport
+                // Virtualized Scrollable Diff Viewport (click any line to select & copy!)
                 .child(
                     div()
                         .flex_1()
@@ -375,6 +557,8 @@ impl Render for HoldDiffView {
                             )
                         })
                         .when(!self.loading && !self.lines.is_empty(), |el| {
+                            let hov_line = p.surface_hover;
+                            let sel_line = self.selected_line;
                             el.child(
                                 div()
                                     .absolute()
@@ -385,7 +569,10 @@ impl Render for HoldDiffView {
                                     .flex_col()
                                     .children((start_idx..end_idx).map(|i| {
                                         let ln = &self.lines[i];
-                                        let (bg, fg) = if ln.starts_with("@@") {
+                                        let is_sel = sel_line == Some(i);
+                                        let (bg, fg) = if is_sel {
+                                            (p.accent_soft, p.text)
+                                        } else if ln.starts_with("@@") {
                                             (with_alpha_hsla(p.hunk, 0.10), p.hunk)
                                         } else if ln.starts_with("+++")
                                             || ln.starts_with("---")
@@ -402,11 +589,20 @@ impl Render for HoldDiffView {
                                         } else {
                                             (Hsla::from(rgba(0)), p.text_dim)
                                         };
+                                        let ln_copy = ln.clone();
                                         div()
+                                            .id(ElementId::Name(format!("dp-ln-{i}").into()))
                                             .w_full()
                                             .h(px(LINE_H))
                                             .px(px(12.0))
                                             .bg(bg)
+                                            .cursor_pointer()
+                                            .hover(move |s| if is_sel { s } else { s.bg(hov_line) })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.selected_line = Some(i);
+                                                let lbl = this.palette.tr("Line copied").to_string();
+                                                this.copy_text(ln_copy.clone(), lbl, cx);
+                                            }))
                                             .flex()
                                             .items_center()
                                             .gap(px(10.0))
@@ -415,7 +611,7 @@ impl Render for HoldDiffView {
                                                     .w(px(34.0))
                                                     .flex_shrink_0()
                                                     .text_size(px(10.0))
-                                                    .text_color(p.text_muted)
+                                                    .text_color(if is_sel { p.accent } else { p.text_muted })
                                                     .child(format!("{:>4}", i + 1)),
                                             )
                                             .child(
@@ -459,6 +655,8 @@ impl Render for HoldDiffView {
                         .text_color(p.text_muted)
                         .child(if self.loading {
                             p.tr("Preparing diff…").to_string()
+                        } else if let Some(msg) = copied_msg {
+                            msg
                         } else {
                             p.tr_format("{} lines", &[&self.lines.len().to_string()])
                         })
@@ -468,7 +666,11 @@ impl Render for HoldDiffView {
                                 .items_center()
                                 .gap(px(6.0))
                                 .text_color(p.text_dim)
-                                .child(p.tr("Scroll wheel to inspect · Release mouse to close")),
+                                .child(if pinned {
+                                    p.tr("Pinned · Click any line to copy · Ctrl+C copies diff · Esc to close")
+                                } else {
+                                    p.tr("Hover popup to pin · Scroll wheel · Release to close")
+                                }),
                         ),
                 ),
         )
