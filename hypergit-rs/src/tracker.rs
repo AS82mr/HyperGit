@@ -20,6 +20,7 @@ pub struct RecentRepo {
 }
 
 pub struct RustyFilesTracker {
+    default_history_path: PathBuf,
     history_path: PathBuf,
     last_mtime: Option<SystemTime>,
     cached: Vec<HistoryEntry>,
@@ -27,18 +28,38 @@ pub struct RustyFilesTracker {
 
 impl RustyFilesTracker {
     pub fn new() -> Self {
-        let history_path = dirs::data_local_dir()
+        let default_history_path = dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("rustyfiles")
             .join("folder_history.json");
         Self {
-            history_path,
+            history_path: default_history_path.clone(),
+            default_history_path,
             last_mtime: None,
             cached: Vec::new(),
         }
     }
 
-    fn load_history(&mut self) -> &[HistoryEntry] {
+    fn resolve_history_path(&self, exe_path: Option<&Path>) -> PathBuf {
+        if let Some(exe) = exe_path {
+            for candidate in portable_history_candidates(exe) {
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        if self.default_history_path.is_file() {
+            return self.default_history_path.clone();
+        }
+        self.history_path.clone()
+    }
+
+    fn load_history(&mut self, exe_path: Option<&Path>) -> &[HistoryEntry] {
+        let resolved = self.resolve_history_path(exe_path);
+        if resolved != self.history_path {
+            self.history_path = resolved;
+            self.last_mtime = None;
+        }
         let Ok(meta) = fs::metadata(&self.history_path) else {
             return &self.cached;
         };
@@ -101,8 +122,8 @@ impl RustyFilesTracker {
     }
 
     pub fn active_directory(&mut self) -> (Option<String>, &'static str) {
-        let (fg_title, all_titles) = enum_rustyfiles_titles();
-        let history = self.load_history();
+        let (fg_title, all_titles, exe_path) = enum_rustyfiles_titles();
+        let history = self.load_history(exe_path.as_deref());
 
         if let Some(ref fg) = fg_title {
             if let Some(m) = Self::match_title(fg, history) {
@@ -123,7 +144,7 @@ impl RustyFilesTracker {
     }
 
     pub fn recent_git_repos(&mut self, extra: &[String], limit: usize) -> Vec<RecentRepo> {
-        let history = self.load_history();
+        let history = self.load_history(None);
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         let iter = extra.iter().map(|s| s.as_str()).chain(history.iter().map(|e| e.path.as_str()));
@@ -174,8 +195,20 @@ fn extract_drive_root(name: &str) -> Option<String> {
     None
 }
 
+fn portable_history_candidates(exe_path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(dir) = exe_path.parent() {
+        out.push(dir.join("data").join("folder_history.json"));
+        if let Some(parent) = dir.parent() {
+            out.push(parent.join("data").join("folder_history.json"));
+        }
+        out.push(dir.join("folder_history.json"));
+    }
+    out
+}
+
 #[cfg(windows)]
-fn enum_rustyfiles_titles() -> (Option<String>, Vec<String>) {
+fn enum_rustyfiles_titles() -> (Option<String>, Vec<String>, Option<PathBuf>) {
     use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -189,6 +222,8 @@ fn enum_rustyfiles_titles() -> (Option<String>, Vec<String>) {
     struct Ctx {
         fg: HWND,
         fg_title: Option<String>,
+        fg_exe: Option<PathBuf>,
+        any_exe: Option<PathBuf>,
         titles: Vec<String>,
     }
 
@@ -212,9 +247,18 @@ fn enum_rustyfiles_titles() -> (Option<String>, Vec<String>) {
             if ok.is_err() {
                 return BOOL(1);
             }
-            let exe = String::from_utf16_lossy(&buf[..sz as usize]).to_ascii_lowercase();
+            let exe_raw = String::from_utf16_lossy(&buf[..sz as usize]);
+            let exe = exe_raw.to_ascii_lowercase();
             if !exe.ends_with("\\rustyfiles.exe") && exe != "rustyfiles.exe" {
                 return BOOL(1);
+            }
+            let ctx = &mut *(lparam.0 as *mut Ctx);
+            let exe_path = PathBuf::from(&exe_raw);
+            if hwnd == ctx.fg {
+                ctx.fg_exe = Some(exe_path.clone());
+            }
+            if ctx.any_exe.is_none() {
+                ctx.any_exe = Some(exe_path);
             }
             let len = GetWindowTextLengthW(hwnd);
             if len <= 0 {
@@ -227,7 +271,6 @@ fn enum_rustyfiles_titles() -> (Option<String>, Vec<String>) {
             }
             let title = String::from_utf16_lossy(&tbuf[..got as usize]).trim().to_string();
             if strip_rf_suffix(&title).is_some() {
-                let ctx = &mut *(lparam.0 as *mut Ctx);
                 if hwnd == ctx.fg {
                     ctx.fg_title = Some(title.clone());
                 }
@@ -241,14 +284,16 @@ fn enum_rustyfiles_titles() -> (Option<String>, Vec<String>) {
         let mut ctx = Ctx {
             fg: GetForegroundWindow(),
             fg_title: None,
+            fg_exe: None,
+            any_exe: None,
             titles: Vec::new(),
         };
         let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
-        (ctx.fg_title, ctx.titles)
+        (ctx.fg_title, ctx.titles, ctx.fg_exe.or(ctx.any_exe))
     }
 }
 
 #[cfg(not(windows))]
-fn enum_rustyfiles_titles() -> (Option<String>, Vec<String>) {
-    (None, Vec::new())
+fn enum_rustyfiles_titles() -> (Option<String>, Vec<String>, Option<PathBuf>) {
+    (None, Vec::new(), None)
 }
