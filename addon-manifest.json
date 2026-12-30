@@ -1,14 +1,14 @@
 {
   "id": "hypergit",
   "name": "HyperGit",
-  "version": "1.1.6",
+  "version": "1.1.7",
   "license": "MIT",
   "by": "community",
   "author": "AS82mr",
   "experimental": true,
   "uninstall": "--uninstall",
   "source": "https://github.com/AS82mr/HyperGit",
-  "icon": "https://github.com/AS82mr/HyperGit/releases/download/v1.1.6/hypergit-256.png",
+  "icon": "https://github.com/AS82mr/HyperGit/releases/download/v1.1.7/hypergit-256.png",
   "summary": "Git source control sidebar that follows your active folder and look in rustyfiles",
   "description": "A standalone Git companion tucked at the edge of your screen (or floating anywhere) that tracks the active folder in rustyfiles. Stage and unstage changes, inspect syntax-colored diffs (or hold Diff to preview without losing your scroll), commit, amend, pull, push, switch branches, manage stashes, revert single files from older commits, organize repositories with search/stars/groups, and connect unlinked folders to GitHub with starter .gitignore, README, LICENSE, and pre-flight secret checks. Follows rustyfiles' look.json live (light, dark and black themes, palette colors, accent, font, text size, and Mica, Mica Alt, Acrylic, Solid, or HyperGlass via rf-glass) and falls back to the Windows system theme when run standalone. Optionally syncs live repo badge and toast notifications with dcIslands over localhost loopback (127.0.0.1). Network activity is strictly limited to user-triggered Git commands (fetch, pull, push, ls-remote) and user-triggered Git Credential Manager OAuth sign-in. No telemetry and no self-updater: rustyfiles manages updates. Settings live in %APPDATA%\\hypergit; Start with Windows is off by default and removed by --uninstall.",
   "usage": "Install and press Open from rustyfiles (Settings › Add-ons), then hover the edge pill (or click the floating orb) to expand it over your current folder. Press Ctrl+Alt+G to toggle from anywhere, Ctrl+Enter to commit, or Ctrl+Shift+Enter to commit and push. For an unlinked folder, click Publish to connect it to a new GitHub repo. Settings and custom themes are stored in %APPDATA%\\hypergit."

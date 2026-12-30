@@ -172,6 +172,9 @@ pub struct HoldDiffView {
     palette: Palette,
     scroll_y: f32,
     scroll_target: f32,
+    scroll_x: f32,
+    scroll_x_target: f32,
+    max_line_chars: usize,
     epoch: Instant,
     open_anim: Motion,
     closing: bool,
@@ -184,6 +187,9 @@ pub struct HoldDiffView {
     visible_layouts: Vec<(usize, TextLayout)>,
     viewport_top_y: f32,
     viewport_bottom_y: f32,
+    viewport_left_x: f32,
+    viewport_right_x: f32,
+    last_card_w: f32,
     copied_banner: Option<(Instant, String)>,
 }
 
@@ -220,6 +226,9 @@ impl HoldDiffView {
             palette,
             scroll_y: 0.0,
             scroll_target: 0.0,
+            scroll_x: 0.0,
+            scroll_x_target: 0.0,
+            max_line_chars: 0,
             epoch: Instant::now(),
             open_anim,
             closing: false,
@@ -232,6 +241,9 @@ impl HoldDiffView {
             visible_layouts: Vec::new(),
             viewport_top_y: HEADER_H + 8.0,
             viewport_bottom_y: POPUP_H - FOOTER_H - 8.0,
+            viewport_left_x: LINE_PAD_X + GUTTER_W + 10.0,
+            viewport_right_x: POPUP_W - LINE_PAD_X - 18.0,
+            last_card_w: POPUP_W - 16.0,
             copied_banner: None,
         }
     }
@@ -273,12 +285,15 @@ impl HoldDiffView {
                 removed += 1;
             }
         }
+        self.max_line_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
         self.lines = lines;
         self.added = added;
         self.removed = removed;
         self.loading = false;
         self.scroll_y = 0.0;
         self.scroll_target = 0.0;
+        self.scroll_x = 0.0;
+        self.scroll_x_target = 0.0;
         self.sel_anchor = None;
         self.sel_head = None;
         self.selecting = false;
@@ -332,6 +347,12 @@ impl HoldDiffView {
         (content_h - body_h).max(0.0)
     }
 
+    fn max_scroll_x(&self, card_w: f32) -> f32 {
+        let code_view_w = (card_w - LINE_PAD_X * 2.0 - GUTTER_W - 22.0).max(120.0);
+        let content_w = self.max_line_chars as f32 * 7.6 + 48.0;
+        (content_w - code_view_w).max(0.0)
+    }
+
     pub fn scroll_by(&mut self, delta_px: f32, cx: &mut Context<Self>) {
         if self.loading || self.lines.is_empty() {
             return;
@@ -340,6 +361,23 @@ impl HoldDiffView {
         self.scroll_target = (self.scroll_target + delta_px).clamp(0.0, max_s);
         if self.reduced {
             self.scroll_y = self.scroll_target;
+        }
+        cx.notify();
+    }
+
+    pub fn scroll_x_by(&mut self, delta_px: f32, card_w: f32, cx: &mut Context<Self>) {
+        if self.loading || self.lines.is_empty() {
+            return;
+        }
+        let max_sx = self.max_scroll_x(card_w);
+        if max_sx <= 0.5 {
+            self.scroll_x = 0.0;
+            self.scroll_x_target = 0.0;
+            return;
+        }
+        self.scroll_x_target = (self.scroll_x_target + delta_px).clamp(0.0, max_sx);
+        if self.reduced {
+            self.scroll_x = self.scroll_x_target;
         }
         cx.notify();
     }
@@ -415,6 +453,15 @@ impl Render for HoldDiffView {
             false
         };
 
+        let scroll_x_diff = self.scroll_x_target - self.scroll_x;
+        let scrolling_x = if scroll_x_diff.abs() > 0.4 {
+            self.scroll_x += scroll_x_diff * 0.36;
+            true
+        } else {
+            self.scroll_x = self.scroll_x_target;
+            false
+        };
+
         let copied_msg = if let Some((ts, ref msg)) = self.copied_banner {
             if ts.elapsed() < Duration::from_millis(1600) {
                 Some(msg.clone())
@@ -426,7 +473,7 @@ impl Render for HoldDiffView {
             None
         };
 
-        if self.open_anim.is_moving() || scrolling || copied_msg.is_some() {
+        if self.open_anim.is_moving() || scrolling || scrolling_x || copied_msg.is_some() {
             window.request_animation_frame();
         }
 
@@ -440,9 +487,25 @@ impl Render for HoldDiffView {
         let card_top = (win_h - card_h) * 0.5;
         self.viewport_top_y = card_top + HEADER_H;
         self.viewport_bottom_y = self.viewport_top_y + body_h;
+        self.viewport_left_x = (win_w - card_w) * 0.5 + LINE_PAD_X + GUTTER_W + 10.0;
+        self.viewport_right_x = (win_w + card_w) * 0.5 - LINE_PAD_X - 10.0;
+        self.last_card_w = card_w;
 
         let max_s = self.max_scroll(win_h);
         let clamped_scroll = self.scroll_y.clamp(0.0, max_s);
+        let max_s_x = self.max_scroll_x(card_w);
+        let clamped_scroll_x = self.scroll_x.clamp(0.0, max_s_x);
+        let h_code_view_w = (card_w - LINE_PAD_X * 2.0 - GUTTER_W - 22.0).max(120.0);
+        let h_content_w = (self.max_line_chars as f32 * 7.6 + 48.0).max(h_code_view_w);
+        let h_thumb_ratio = (h_code_view_w / h_content_w).clamp(0.10, 1.0);
+        let h_track_w = (h_code_view_w - 8.0).max(24.0);
+        let h_thumb_w = (h_track_w * h_thumb_ratio).max(26.0);
+        let h_scroll_frac = if max_s_x > 0.5 {
+            (clamped_scroll_x / max_s_x).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let h_thumb_left = LINE_PAD_X + GUTTER_W + 10.0 + (h_track_w - h_thumb_w) * h_scroll_frac;
 
         let p = self.palette.clone();
         let scale = window.scale_factor();
@@ -576,10 +639,22 @@ impl Render for HoldDiffView {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .h_full()
                             .overflow_hidden()
-                            .text_size(p.fs(11.3))
-                            .text_color(fg)
-                            .child(styled),
+                            .relative()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(px(-clamped_scroll_x))
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .text_size(p.fs(11.3))
+                                    .text_color(fg)
+                                    .child(styled),
+                            ),
                     ),
             );
         }
@@ -610,8 +685,20 @@ impl Render for HoldDiffView {
             .items_center()
             .justify_center()
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                let dy = f32::from(ev.delta.pixel_delta(px(38.0)).y);
-                this.scroll_by(-dy, cx);
+                let d = ev.delta.pixel_delta(px(38.0));
+                let dy = f32::from(d.y);
+                let dx = f32::from(d.x);
+                let cw = this.last_card_w;
+                if ev.modifiers.shift && dx.abs() < 0.1 {
+                    this.scroll_x_by(-dy, cw, cx);
+                } else {
+                    if dy.abs() > 0.01 {
+                        this.scroll_by(-dy, cx);
+                    }
+                    if dx.abs() > 0.01 {
+                        this.scroll_x_by(-dx, cw, cx);
+                    }
+                }
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if !this.selecting {
@@ -623,10 +710,17 @@ impl Render for HoldDiffView {
                     return;
                 }
                 let py = f32::from(ev.position.y);
+                let px_x = f32::from(ev.position.x);
                 if py < this.viewport_top_y + 18.0 {
                     this.scroll_by(-14.0, cx);
                 } else if py > this.viewport_bottom_y - 18.0 {
                     this.scroll_by(14.0, cx);
+                }
+                let cw = this.last_card_w;
+                if px_x < this.viewport_left_x + 24.0 {
+                    this.scroll_x_by(-18.0, cw, cx);
+                } else if px_x > this.viewport_right_x - 24.0 {
+                    this.scroll_x_by(18.0, cw, cx);
                 }
                 let pos = this.hit_test_diff_pos(ev.position);
                 if this.sel_head != Some(pos) {
@@ -1008,6 +1102,18 @@ impl Render for HoldDiffView {
                                         .right(px(4.0))
                                         .w(px(4.0))
                                         .h(px(thumb_h))
+                                        .rounded(px(99.0))
+                                        .bg(p.border_strong),
+                                )
+                            })
+                            .when(max_s_x > 0.5, |el2| {
+                                el2.child(
+                                    div()
+                                        .absolute()
+                                        .bottom(px(4.0))
+                                        .left(px(h_thumb_left))
+                                        .w(px(h_thumb_w))
+                                        .h(px(4.0))
                                         .rounded(px(99.0))
                                         .bg(p.border_strong),
                                 )

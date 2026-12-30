@@ -117,6 +117,47 @@ pub struct StashInfo {
     pub message: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitErrorHint {
+    None,
+    PushRejectedBehind,
+    MergeConflict,
+    AuthFailed,
+    NoUpstream,
+    DirtyWorktree,
+}
+
+pub fn classify_git_error(raw: &str) -> GitErrorHint {
+    let low = raw.to_ascii_lowercase();
+    if low.contains("non-fast-forward")
+        || low.contains("fetch first")
+        || low.contains("tip of your current branch is behind")
+        || low.contains("[rejected]")
+    {
+        GitErrorHint::PushRejectedBehind
+    } else if low.contains("conflict")
+        || low.contains("could not apply")
+        || low.contains("unmerged files")
+    {
+        GitErrorHint::MergeConflict
+    } else if low.contains("authentication failed")
+        || low.contains("could not read username")
+        || low.contains("could not read password")
+        || low.contains("permission denied")
+        || low.contains("403")
+    {
+        GitErrorHint::AuthFailed
+    } else if low.contains("has no upstream branch") || low.contains("set-upstream") {
+        GitErrorHint::NoUpstream
+    } else if low.contains("would be overwritten by merge")
+        || low.contains("please commit your changes or stash them")
+    {
+        GitErrorHint::DirtyWorktree
+    } else {
+        GitErrorHint::None
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct OpResult {
     pub ok: bool,
@@ -544,6 +585,19 @@ pub fn push(root: &str, branch: &str, set_upstream: bool) -> OpResult {
 
 pub fn pull(root: &str) -> OpResult {
     to_op(run_git(&["pull"], Some(root)), "Pulled latest changes")
+}
+
+pub fn pull_rebase_and_push(root: &str, branch: &str) -> OpResult {
+    let rb = run_git(&["pull", "--rebase", "--autostash"], Some(root));
+    let rb_res = to_op(rb, "Rebased onto remote");
+    if !rb_res.ok {
+        return rb_res;
+    }
+    let mut pr = push(root, branch, false);
+    if pr.ok {
+        pr.message = "Rebased & pushed to remote.".into();
+    }
+    pr
 }
 
 pub fn fetch(root: &str) -> OpResult {
@@ -1520,5 +1574,16 @@ mod tests {
         assert_eq!(dirty.pending_count(false), 6);
         assert!(dirty.needs_attention(true));
         assert!(dirty.needs_attention(false));
+    }
+
+    #[test]
+    fn classify_git_error_identifies_common_recovery_hints() {
+        let non_ff = "To https://github.com/AS82mr/BurgerClubES.git\n ! [rejected] main -> main (non-fast-forward)\nhint: Updates were rejected because the tip of your current branch is behind";
+        assert_eq!(classify_git_error(non_ff), GitErrorHint::PushRejectedBehind);
+        assert_eq!(classify_git_error("fatal: Authentication failed for 'https://github.com/a/b.git'"), GitErrorHint::AuthFailed);
+        assert_eq!(classify_git_error("fatal: The current branch feat has no upstream branch."), GitErrorHint::NoUpstream);
+        assert_eq!(classify_git_error("CONFLICT (content): Merge conflict in src/app.rs"), GitErrorHint::MergeConflict);
+        assert_eq!(classify_git_error("error: Your local changes to the following files would be overwritten by merge"), GitErrorHint::DirtyWorktree);
+        assert_eq!(classify_git_error("something totally unknown"), GitErrorHint::None);
     }
 }

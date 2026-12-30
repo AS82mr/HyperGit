@@ -159,6 +159,7 @@ pub struct Config {
     pub pre_sync_theme_override: String,
     pub recent_repos: Vec<String>,
     pub pinned_repos: Vec<String>,
+    pub ignored_repos: Vec<String>,
     pub repo_groups: HashMap<String, String>,
     #[serde(default = "default_saved_groups")]
     pub saved_groups: Vec<String>,
@@ -202,6 +203,7 @@ impl Default for Config {
             pre_sync_theme_override: String::new(),
             recent_repos: Vec::new(),
             pinned_repos: Vec::new(),
+            ignored_repos: Vec::new(),
             repo_groups: HashMap::new(),
             saved_groups: default_saved_groups(),
         }
@@ -220,6 +222,25 @@ impl Config {
     pub fn is_repo_pinned(&self, path: &str) -> bool {
         let key = Self::norm_repo_key(path);
         !key.is_empty() && self.pinned_repos.iter().any(|p| Self::norm_repo_key(p) == key)
+    }
+
+    pub fn is_repo_ignored(&self, path: &str) -> bool {
+        let key = Self::norm_repo_key(path);
+        !key.is_empty() && self.ignored_repos.iter().any(|p| Self::norm_repo_key(p) == key)
+    }
+
+    pub fn toggle_repo_ignored(&mut self, path: &str) -> bool {
+        let key = Self::norm_repo_key(path);
+        if key.is_empty() {
+            return false;
+        }
+        if let Some(pos) = self.ignored_repos.iter().position(|p| Self::norm_repo_key(p) == key) {
+            self.ignored_repos.remove(pos);
+            false
+        } else {
+            self.ignored_repos.insert(0, path.trim().to_string());
+            true
+        }
     }
 
     pub fn toggle_repo_pin(&mut self, path: &str) -> bool {
@@ -350,4 +371,19 @@ pub fn add_recent_repo(cfg: &mut Config, repo: &str) {
     cfg.recent_repos.retain(|p| p.to_ascii_lowercase() != norm);
     cfg.recent_repos.insert(0, trimmed.to_string());
     cfg.recent_repos.truncate(40);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn toggle_repo_ignored_normalizes_case_and_trailing_slashes() {
+        let mut cfg = Config::default();
+        assert!(!cfg.is_repo_ignored(r"C:\Users\Dev\MyRepo\"));
+        assert!(cfg.toggle_repo_ignored(r"C:\Users\Dev\MyRepo\"));
+        assert!(cfg.is_repo_ignored(r"c:\users\dev\myrepo"));
+        assert!(!cfg.toggle_repo_ignored(r"c:\users\dev\myrepo/"));
+        assert!(!cfg.is_repo_ignored(r"C:\Users\Dev\MyRepo"));
+    }
 }

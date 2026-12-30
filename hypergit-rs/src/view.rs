@@ -102,6 +102,9 @@ struct Toast {
     kind: ToastKind,
     title: String,
     subtitle: String,
+    detail: String,
+    expanded: bool,
+    hint: git::GitErrorHint,
     auth_error: bool,
     started: Instant,
     duration: Duration,
@@ -315,6 +318,8 @@ pub struct HyperGitView {
     last_hub_sig: String,
 
     repo_popover: bool,
+    repo_popover_entered: bool,
+    repo_popover_leave_since: Option<Instant>,
     branch_popover: bool,
     confirm: Option<(String, ConfirmAction)>,
     toast: Option<Toast>,
@@ -477,6 +482,8 @@ impl HyperGitView {
             hub_client,
             last_hub_sig: String::new(),
             repo_popover: false,
+            repo_popover_entered: false,
+            repo_popover_leave_since: None,
             branch_popover: false,
             confirm: None,
             toast: None,
@@ -608,7 +615,7 @@ impl HyperGitView {
             cx.notify();
         }
         if let Some(ref t) = self.toast {
-            if Instant::now() >= t.until {
+            if !t.expanded && Instant::now() >= t.until {
                 self.rig.set_toast_visible(false, self.motion_preset());
                 if !self.rig.toast.is_moving() {
                     self.toast = None;
@@ -1010,15 +1017,57 @@ impl HyperGitView {
         cx: &mut Context<Self>,
     ) {
         let now = Instant::now();
+        let mut title = title.into();
+        let raw_sub = subtitle.into();
+        let mut subtitle = raw_sub.clone();
+        let mut detail = raw_sub.clone();
+        let mut hint = git::GitErrorHint::None;
+        if kind == ToastKind::Error {
+            let detected = git::classify_git_error(&raw_sub);
+            hint = if detected != git::GitErrorHint::None {
+                detected
+            } else {
+                git::classify_git_error(&title)
+            };
+            if detail.is_empty() && title.len() > 70 {
+                detail = title.clone();
+            }
+            match hint {
+                git::GitErrorHint::PushRejectedBehind => {
+                    title = self.palette.tr("Push rejected — remote has newer commits").into();
+                    subtitle = self.palette.tr("Pull & rebase remote changes, then push.").into();
+                }
+                git::GitErrorHint::NoUpstream => {
+                    title = self.palette.tr("Branch has no upstream").into();
+                    subtitle = self.palette.tr("Publish this branch to origin to push.").into();
+                }
+                git::GitErrorHint::AuthFailed => {
+                    title = self.palette.tr("Git authentication failed").into();
+                    subtitle = self.palette.tr("Sign in or update your token in Accounts.").into();
+                }
+                git::GitErrorHint::MergeConflict => {
+                    title = self.palette.tr("Merge conflict detected").into();
+                    subtitle = self.palette.tr("Resolve conflicted files in Changes, then commit.").into();
+                }
+                git::GitErrorHint::DirtyWorktree => {
+                    title = self.palette.tr("Uncommitted changes block operation").into();
+                    subtitle = self.palette.tr("Commit or stash local changes first.").into();
+                }
+                git::GitErrorHint::None => {
+                    if let Some(first) = raw_sub.lines().find(|l| !l.trim().is_empty()) {
+                        subtitle = first.trim().to_string();
+                    }
+                }
+            }
+        }
         let secs = match kind {
-            ToastKind::Error => 6.0,
+            ToastKind::Error if hint != git::GitErrorHint::None => 14.0,
+            ToastKind::Error => 10.0,
             ToastKind::Push | ToastKind::CleanTree => 4.2,
             ToastKind::Commit => 3.6,
             ToastKind::Success | ToastKind::Info => 3.0,
         };
         let duration = Duration::from_secs_f32(secs);
-        let title = title.into();
-        let subtitle = subtitle.into();
         if self.cfg.sync_dcislands_hub {
             let acc = match kind {
                 ToastKind::Error => "#F87171",
@@ -1031,6 +1080,9 @@ impl HyperGitView {
             kind,
             title,
             subtitle,
+            detail,
+            expanded: false,
+            hint,
             auth_error,
             started: now,
             duration,
@@ -1435,7 +1487,7 @@ impl HyperGitView {
                 return;
             }
             let key = Config::norm_repo_key(trimmed);
-            if key.is_empty() || seen.contains(&key) || !Path::new(trimmed).is_dir() {
+            if key.is_empty() || seen.contains(&key) || !Path::new(trimmed).is_dir() || self.cfg.is_repo_ignored(trimmed) {
                 return;
             }
             seen.insert(key);
@@ -1481,6 +1533,37 @@ impl HyperGitView {
             });
         })
         .detach();
+    }
+
+    pub fn tick_repo_popover_hover(&mut self, cursor_in_panel: bool, cx: &mut Context<Self>) {
+        if !self.repo_popover {
+            self.repo_popover_entered = false;
+            self.repo_popover_leave_since = None;
+            return;
+        }
+        let now = Instant::now();
+        if self.repo_popover_entered {
+            if let Some(since) = self.repo_popover_leave_since {
+                if now.duration_since(since) >= Duration::from_millis(220) {
+                    self.repo_popover = false;
+                    self.repo_popover_entered = false;
+                    self.repo_popover_leave_since = None;
+                    self.rig.set_popover_open(false, self.motion_preset());
+                    cx.notify();
+                }
+            }
+        } else if !cursor_in_panel {
+            let since = *self.repo_popover_leave_since.get_or_insert(now);
+            if now.duration_since(since) >= Duration::from_millis(320) {
+                self.repo_popover = false;
+                self.repo_popover_entered = false;
+                self.repo_popover_leave_since = None;
+                self.rig.set_popover_open(false, self.motion_preset());
+                cx.notify();
+            }
+        } else {
+            self.repo_popover_leave_since = None;
+        }
     }
 
     pub fn on_publish_closed(&mut self, cx: &mut Context<Self>) {
@@ -4708,6 +4791,8 @@ impl HyperGitView {
                             .active(|s| s.bg(p.surface_active))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.repo_popover = !this.repo_popover;
+                                this.repo_popover_entered = false;
+                                this.repo_popover_leave_since = None;
                                 this.branch_popover = false;
                                 let open = this.repo_popover;
                                 this.rig.set_popover_open(open, this.motion_preset());
@@ -5014,7 +5099,7 @@ impl HyperGitView {
                 // Build unified deduplicated repo list from tracker + saved recents + pinned
                 let include_untr = self.cfg.show_untracked;
                 let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-                let mut all_repos: Vec<(usize, String, String, bool, Option<String>, Option<RepoQuickSummary>)> = Vec::new();
+                let mut all_repos: Vec<(usize, String, String, bool, bool, Option<String>, Option<RepoQuickSummary>)> = Vec::new();
                 let mut push_repo = |raw: &str, name_hint: Option<&str>| {
                     let trimmed = raw.trim();
                     if trimmed.is_empty() {
@@ -5034,10 +5119,11 @@ impl HyperGitView {
                         .or_else(|| Path::new(trimmed).file_name().and_then(|s| s.to_str()).map(|s| s.to_string()))
                         .unwrap_or_else(|| trimmed.to_string());
                     let pinned = self.cfg.is_repo_pinned(trimmed);
+                    let ignored = self.cfg.is_repo_ignored(trimmed);
                     let group = self.cfg.repo_group(trimmed).map(|s| s.to_string());
-                    let sum = self.repo_summaries.get(&key).cloned();
+                    let sum = if ignored { None } else { self.repo_summaries.get(&key).cloned() };
                     let orig_idx = all_repos.len();
-                    all_repos.push((orig_idx, nm, trimmed.to_string(), pinned, group, sum));
+                    all_repos.push((orig_idx, nm, trimmed.to_string(), pinned, ignored, group, sum));
                 };
                 for r in &self.cfg.pinned_repos {
                     push_repo(r, None);
@@ -5048,18 +5134,26 @@ impl HyperGitView {
                 for r in &self.cfg.recent_repos {
                     push_repo(r, None);
                 }
+                for r in &self.cfg.ignored_repos {
+                    push_repo(r, None);
+                }
                 if !self.repo_root.is_empty() {
                     push_repo(&self.repo_root, None);
                 }
                 // Attention-first sorting: dirty repos (highest pending first) -> ahead/behind -> clean -> scanning; pinned first within each tier.
                 all_repos.sort_by(|a, b| {
-                    repo_sort_key(a.3, a.5.as_ref(), include_untr, a.0)
-                        .cmp(&repo_sort_key(b.3, b.5.as_ref(), include_untr, b.0))
+                    repo_sort_key(a.3, a.6.as_ref(), include_untr, a.0)
+                        .cmp(&repo_sort_key(b.3, b.6.as_ref(), include_untr, b.0))
                 });
 
                 let mut dirty_repo_cnt = 0usize;
                 let mut clean_repo_cnt = 0usize;
-                for (_, _, _, _, _, sum) in &all_repos {
+                let mut ignored_repo_cnt = 0usize;
+                for (_, _, _, _, ignored, _, sum) in &all_repos {
+                    if *ignored {
+                        ignored_repo_cnt += 1;
+                        continue;
+                    }
                     if let Some(s) = sum {
                         if s.needs_attention(include_untr) {
                             dirty_repo_cnt += 1;
@@ -5080,11 +5174,12 @@ impl HyperGitView {
 
                 let filtered: Vec<_> = all_repos
                     .into_iter()
-                    .filter(|(_, nm, path, pinned, grp, _)| {
+                    .filter(|(_, nm, path, pinned, ignored, grp, _)| {
                         let pass_filter = match active_filter.as_str() {
-                            "all" => true,
-                            "starred" => *pinned,
-                            g => grp.as_deref().map(|x| x.eq_ignore_ascii_case(g)).unwrap_or(false),
+                            "ignored" => *ignored,
+                            "all" => !*ignored,
+                            "starred" => !*ignored && *pinned,
+                            g => !*ignored && grp.as_deref().map(|x| x.eq_ignore_ascii_case(g)).unwrap_or(false),
                         };
                         if !pass_filter {
                             return false;
@@ -5105,6 +5200,9 @@ impl HyperGitView {
                 for g in &self.cfg.saved_groups {
                     filter_chips.push((g.to_ascii_lowercase(), g.clone()));
                 }
+                if ignored_repo_cnt > 0 || active_filter == "ignored" {
+                    filter_chips.push(("ignored".into(), format!("{} ({ignored_repo_cnt})", p.tr("Ignored"))));
+                }
                 let star_gold = Hsla::from(rgb(0xFACC15));
                 let search_has_text = !search_q.is_empty();
 
@@ -5116,6 +5214,15 @@ impl HyperGitView {
 
                 el.child(
                     div()
+                        .id("repo-popover-card")
+                        .on_hover(cx.listener(|this, hovered: &bool, _, _| {
+                            if *hovered {
+                                this.repo_popover_entered = true;
+                                this.repo_popover_leave_since = None;
+                            } else if this.repo_popover_entered {
+                                this.repo_popover_leave_since = Some(Instant::now());
+                            }
+                        }))
                         .absolute()
                         .left(px(12.0))
                         .right(px(12.0))
@@ -5262,10 +5369,11 @@ impl HyperGitView {
                                             .child(p.tr("No matching repositories")),
                                     )
                                 })
-                                .children(filtered.into_iter().enumerate().map(|(i, (_, rname, rpath, pinned, grp, sum_opt))| {
+                                .children(filtered.into_iter().enumerate().map(|(i, (_, rname, rpath, pinned, ignored, grp, sum_opt))| {
                                     let rp_click = rpath.clone();
                                     let rp_star = rpath.clone();
                                     let rp_grp = rpath.clone();
+                                    let rp_ign = rpath.clone();
                                     let active = rpath.eq_ignore_ascii_case(&self.repo_root);
                                     let has_grp = grp.is_some();
                                     let grp_lbl = grp.unwrap_or_else(|| p.tr("+ Tag").into());
@@ -5427,6 +5535,27 @@ impl HyperGitView {
                                                 }))
                                                 .child(grp_lbl),
                                         )
+                                        .child(self.mini_icon_btn(
+                                            format!("rp-ign-{i}"),
+                                            if ignored { IconName::Eye } else { IconName::EyeOff },
+                                            if ignored { p.accent } else { p.text_muted },
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let now_ign = this.cfg.toggle_repo_ignored(&rp_ign);
+                                                config::save(&this.cfg);
+                                                this.notify_toast(
+                                                    ToastKind::Info,
+                                                    this.palette.tr(if now_ign { "Repository ignored" } else { "Repository restored" }),
+                                                    "",
+                                                    false,
+                                                    cx,
+                                                );
+                                                if !now_ign {
+                                                    this.refresh_repo_summaries(cx);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
                                 })),
                         ),
                 )
@@ -5536,6 +5665,17 @@ impl HyperGitView {
             .when_some(self.toast.as_ref().filter(|_| toast_t > 0.02), |el, toast| {
                 let is_error = toast.kind == ToastKind::Error;
                 let is_celeb = matches!(toast.kind, ToastKind::Push | ToastKind::CleanTree | ToastKind::Commit);
+                let has_expandable = is_error && (toast.hint != git::GitErrorHint::None || toast.detail.len() > 70 || toast.detail.contains('\n'));
+                let toast_expanded = toast.expanded;
+                let toast_hint = toast.hint;
+                let toast_detail_copy = toast.detail.clone();
+                let toast_detail_show = toast.detail.clone();
+                let root_for_act = self.repo_root.clone();
+                let branch_for_act = self
+                    .git_status
+                    .as_ref()
+                    .map(|s| s.branch.clone())
+                    .unwrap_or_default();
                 let (tone, tone_bg, icon_name) = match toast.kind {
                     ToastKind::Push => (p.ok, p.ok_bg, IconName::Rocket),
                     ToastKind::CleanTree => (p.ok, p.ok_bg, IconName::Sparkles),
@@ -5546,7 +5686,11 @@ impl HyperGitView {
                 };
                 let bot = 14.0 - 26.0 * (1.0 - toast_t.clamp(0.0, 1.18));
                 let elapsed = toast.started.elapsed().as_secs_f32();
-                let remain = (1.0 - (elapsed / toast.duration.as_secs_f32().max(0.5))).clamp(0.0, 1.0);
+                let remain = if toast_expanded {
+                    1.0
+                } else {
+                    (1.0 - (elapsed / toast.duration.as_secs_f32().max(0.5))).clamp(0.0, 1.0)
+                };
                 let bar_w = (388.0 * remain).max(0.0);
 
                 // Subtle 10-particle radial sparkle burst on Push / CleanTree / Commit
@@ -5569,11 +5713,12 @@ impl HyperGitView {
                         .right(px(12.0))
                         .bottom(px(bot))
                         .opacity(toast_t.clamp(0.0, 1.0))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.rig.set_toast_visible(false, this.motion_preset());
-                            cx.notify();
-                        }))
+                        .when(!is_error, |b| {
+                            b.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                this.rig.set_toast_visible(false, this.motion_preset());
+                                cx.notify();
+                            }))
+                        })
                         // Outer rounded card clips ONLY the countdown bar — sparkles fly freely outside!
                         .child(
                             div()
@@ -5584,6 +5729,8 @@ impl HyperGitView {
                                 .border_color(tone)
                                 .shadow_lg()
                                 .overflow_hidden()
+                                .flex()
+                                .flex_col()
                                 .child(
                                     div()
                                         .flex()
@@ -5591,7 +5738,7 @@ impl HyperGitView {
                                         .justify_between()
                                         .gap(px(10.0))
                                         .px(px(12.0))
-                                        .py(px(10.5))
+                                        .py(px(10.0))
                                         .child(
                                             div()
                                                 .flex_1()
@@ -5642,13 +5789,13 @@ impl HyperGitView {
                                                         .flex()
                                                         .flex_col()
                                                         .gap(px(1.5))
-                                                        .child(div().text_size(p.fs(11.8)).font_weight(FontWeight::SEMIBOLD).text_color(if is_error { p.danger } else { p.text }).truncate().child(toast.title.clone()))
+                                                        .child(div().text_size(p.fs(11.6)).font_weight(FontWeight::SEMIBOLD).text_color(if is_error { p.danger } else { p.text }).truncate().child(toast.title.clone()))
                                                         .when(!toast.subtitle.is_empty(), |col| {
-                                                            col.child(div().text_size(p.fs(10.3)).text_color(p.text_dim).truncate().child(toast.subtitle.clone()))
+                                                            col.child(div().text_size(p.fs(10.1)).text_color(p.text_dim).truncate().child(toast.subtitle.clone()))
                                                         }),
                                                 ),
                                         )
-                                        .when(toast.auth_error, |t| {
+                                        .when(toast.auth_error && toast_hint != git::GitErrorHint::AuthFailed, |t| {
                                             t.child(self.chip_btn("toast-auth", None, p.tr("Link GitHub →"), true, false, cx.listener(|this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 this.toast = None;
@@ -5656,10 +5803,108 @@ impl HyperGitView {
                                                 this.switch_tab(Tab::Accounts, cx);
                                             })))
                                         })
-                                        .when(!toast.auth_error, |t| {
+                                        .when(is_error, |t| {
+                                            t.child(self.mini_icon_btn("toast-close", IconName::X, p.text_muted, cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.toast = None;
+                                                this.rig.set_toast_visible(false, this.motion_preset());
+                                                cx.notify();
+                                            })))
+                                        })
+                                        .when(!is_error && !toast.auth_error, |t| {
                                             t.child(vec_icon(IconName::X, 12.0, p.text_muted))
                                         }),
                                 )
+                                .when(has_expandable, |card| {
+                                    let r_rb = root_for_act.clone();
+                                    let b_rb = branch_for_act.clone();
+                                    let r_pl = root_for_act.clone();
+                                    let r_up = root_for_act.clone();
+                                    let b_up = branch_for_act.clone();
+                                    card.child(
+                                        div()
+                                            .px(px(12.0))
+                                            .pb(px(8.0))
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap(px(5.0))
+                                            .when(toast_hint == git::GitErrorHint::PushRejectedBehind && !root_for_act.is_empty(), |row| {
+                                                row.child(self.chip_btn("toast-pull-push", Some(IconName::GitPullRequest), p.tr("Pull & Push"), true, false, cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let (r, b) = (r_rb.clone(), b_rb.clone());
+                                                    this.toast = None;
+                                                    this.rig.set_toast_visible(false, this.motion_preset());
+                                                    this.run_git_op(cx, move || git::pull_rebase_and_push(&r, &b), false, false);
+                                                })))
+                                                .child(self.chip_btn("toast-pull-only", Some(IconName::ArrowDown), p.tr("Pull"), false, false, cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let r = r_pl.clone();
+                                                    this.toast = None;
+                                                    this.rig.set_toast_visible(false, this.motion_preset());
+                                                    this.run_git_op(cx, move || git::pull(&r), false, false);
+                                                })))
+                                            })
+                                            .when(toast_hint == git::GitErrorHint::NoUpstream && !root_for_act.is_empty(), |row| {
+                                                row.child(self.chip_btn("toast-pub-br", Some(IconName::Upload), p.tr("Publish Branch"), true, false, cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let (r, b) = (r_up.clone(), b_up.clone());
+                                                    this.toast = None;
+                                                    this.rig.set_toast_visible(false, this.motion_preset());
+                                                    this.run_git_op(cx, move || git::push(&r, &b, true), false, false);
+                                                })))
+                                            })
+                                            .when(toast_hint == git::GitErrorHint::AuthFailed, |row| {
+                                                row.child(self.chip_btn("toast-go-acct", None, p.tr("Accounts"), true, false, cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toast = None;
+                                                    this.rig.set_toast_visible(false, this.motion_preset());
+                                                    this.switch_tab(Tab::Accounts, cx);
+                                                })))
+                                            })
+                                            .child(self.chip_btn(
+                                                "toast-details-toggle",
+                                                Some(if toast_expanded { IconName::ChevronUp } else { IconName::ChevronDown }),
+                                                if toast_expanded { p.tr("Hide") } else { p.tr("Details") },
+                                                false,
+                                                false,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if let Some(ref mut t) = this.toast {
+                                                        t.expanded = !t.expanded;
+                                                        if !t.expanded {
+                                                            t.until = Instant::now() + Duration::from_secs(6);
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .when(!toast_detail_copy.is_empty(), |row| {
+                                                row.child(self.chip_btn("toast-copy-err", Some(IconName::Copy), p.tr("Copy"), false, false, cx.listener(move |_, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    cx.write_to_clipboard(ClipboardItem::new_string(toast_detail_copy.clone()));
+                                                })))
+                                            }),
+                                    )
+                                })
+                                .when(toast_expanded && !toast_detail_show.is_empty(), |card| {
+                                    card.child(
+                                        div()
+                                            .id("toast-detail-scroll")
+                                            .mx(px(12.0))
+                                            .mb(px(8.0))
+                                            .p(px(8.0))
+                                            .max_h(px(135.0))
+                                            .overflow_y_scroll()
+                                            .rounded(px(9.0))
+                                            .bg(p.input_bg)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .text_size(p.fs(10.0))
+                                            .text_color(p.text_dim)
+                                            .child(toast_detail_show),
+                                    )
+                                })
                                 // Bottom 2px auto-dismiss countdown progress bar (inset inside rounded corner)
                                 .child(
                                     div()

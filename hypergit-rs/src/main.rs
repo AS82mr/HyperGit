@@ -608,37 +608,36 @@ fn main() {
                             } else {
                                 // ---- 4. Expanded auto-collapse when cursor leaves ----
                                 enter_since = None;
+                                let panel_w = (414.0 * scale).round() as i32;
+                                let edge_inset = (12.0 * scale).round() as i32;
+                                let v_inset = (16.0 * scale).round() as i32;
+                                let pad = (6.0 * scale).round() as i32;
+                                let (pl, pt, pr, pb) = match v.cfg.dock() {
+                                    DockMode::Right => (r - edge_inset - panel_w, t + v_inset, r, b - v_inset),
+                                    DockMode::Left => (l, t + v_inset, l + edge_inset + panel_w, b - v_inset),
+                                    DockMode::Top => {
+                                        let cx = (l + r) / 2;
+                                        (cx - panel_w / 2, t, cx + panel_w / 2, b - v_inset)
+                                    }
+                                    DockMode::Float => {
+                                        let cx = (l + r) / 2;
+                                        (cx - panel_w / 2, t + v_inset, cx + panel_w / 2, b - v_inset)
+                                    }
+                                };
+                                let inside = cx_px >= pl - pad
+                                    && cx_px <= pr + pad
+                                    && cy_px >= pt - pad
+                                    && cy_px <= pb + pad;
+                                v.tick_repo_popover_hover(inside, cx);
                                 if v.cfg.pinned_open || v.interaction_locked(window, cx) || now < v.grace_until || over_pinned_diff {
                                     leave_since = None;
+                                } else if inside {
+                                    leave_since = None;
                                 } else {
-                                    let panel_w = (414.0 * scale).round() as i32;
-                                    let edge_inset = (12.0 * scale).round() as i32;
-                                    let v_inset = (16.0 * scale).round() as i32;
-                                    let pad = (6.0 * scale).round() as i32;
-                                    let (pl, pt, pr, pb) = match v.cfg.dock() {
-                                        DockMode::Right => (r - edge_inset - panel_w, t + v_inset, r, b - v_inset),
-                                        DockMode::Left => (l, t + v_inset, l + edge_inset + panel_w, b - v_inset),
-                                        DockMode::Top => {
-                                            let cx = (l + r) / 2;
-                                            (cx - panel_w / 2, t, cx + panel_w / 2, b - v_inset)
-                                        }
-                                        DockMode::Float => {
-                                            let cx = (l + r) / 2;
-                                            (cx - panel_w / 2, t + v_inset, cx + panel_w / 2, b - v_inset)
-                                        }
-                                    };
-                                    let inside = cx_px >= pl - pad
-                                        && cx_px <= pr + pad
-                                        && cy_px >= pt - pad
-                                        && cy_px <= pb + pad;
-                                    if inside {
+                                    let start = *leave_since.get_or_insert(now);
+                                    if now.duration_since(start) >= Duration::from_millis(v.cfg.collapse_delay_ms) {
                                         leave_since = None;
-                                    } else {
-                                        let start = *leave_since.get_or_insert(now);
-                                        if now.duration_since(start) >= Duration::from_millis(v.cfg.collapse_delay_ms) {
-                                            leave_since = None;
-                                            v.set_expanded(false, false, window, cx);
-                                        }
+                                        v.set_expanded(false, false, window, cx);
                                     }
                                 }
                             }
