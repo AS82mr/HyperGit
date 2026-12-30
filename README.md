@@ -5,7 +5,7 @@
 <br />
 
 [![Release](https://img.shields.io/github/v/release/AS82mr/HyperGit?style=flat-square&color=00B7C3&label=release)](https://github.com/AS82mr/HyperGit/releases/latest)
-[![Platform](https://img.shields.io/badge/platform-windows--x64-1e293b?style=flat-square)](https://github.com/AS82mr/HyperGit/releases)
+[![Platform](https://img.shields.io/badge/platform-windows--x64%20%7C%20arm64-1e293b?style=flat-square)](https://github.com/AS82mr/HyperGit/releases)
 [![License](https://img.shields.io/badge/license-MIT-334155?style=flat-square)](LICENSE)
 
 **A standalone Git source control sidebar that follows your active folder and look in rustyfiles.**  
@@ -34,8 +34,11 @@ Start a project locally with `git init` and click **`Publish`** right from the t
   <img src="assets/publish-and-organizer.png" alt="Guided Publish to GitHub wizard and Repo Organizer" width="96%" />
 </div>
 
-### History Accordion, Per-File Revert &amp; Scroll-Locked Hold-to-Preview Diff
-Click any commit to expand its changed files inline (no double scrollbars), revert a single file from an older commit (left unstaged for review) or the whole commit, or click any hash to open it in your browser. **Hold left-click on any `Diff` button** to pop open a centered diff viewer — the History scrollbar locks while you scroll inside the preview, and releasing closes it.
+### 10-Language Interface &amp; Multi-Line Commits
+Choose **`Auto (RustyFiles)`** (following `look.json` / `--lang`) or pick from **10 built-in languages** — English, Korean, Spanish, French, German, Simplified Chinese, Japanese, Portuguese, Turkish, and Russian — right inside **Settings › Language** with live placeholder updates (special thanks to `@scarlel96-design` in [#2](https://github.com/AS82mr/HyperGit/pull/2) for the Korean localization foundation). On the Changes tab, toggle **`Body`** beside `Amend` (or paste multi-line text) to write full subject + bulleted commit messages with a `72`-char hint, committed cleanly via `git commit -F -`.
+
+### History Accordion, Per-File Revert &amp; Pinnable Hold-to-Preview Diff
+Click any commit to expand its changed files inline (no double scrollbars), revert a single file from an older commit (left unstaged for review) or the whole commit, or click any hash to open it in your browser. **Hold left-click on any `Diff` button** to pop open a centered diff viewer — move your cursor onto the popup to **automatically pin it**, scroll freely, click any line or **`Copy`** (`Ctrl+C`) to copy text, and close via `Esc`, `×`, or the optional **Auto-unpin diff when cursor leaves** toggle in Settings.
 
 <div align="center">
   <img src="assets/history-hold-diff.png" alt="History commit accordion with center-screen hold-to-preview diff" width="96%" />
@@ -94,7 +97,8 @@ hypergit.exe --uninstall
 | Expand docked island | Hover edge pill (`Right` / `Left` / `Top`) or click |
 | Expand floating orb | Click circle (hover glows) |
 | Move / snap anywhere | Drag collapsed pill/orb or header grip handle |
-| Hold-to-preview diff | Hold LMB on **Diff** eye button + scroll wheel (panel scroll locks); release to close |
+| Hold-to-preview &amp; pin diff | Hold LMB on **Diff** eye button + scroll wheel; hover popup to pin (`Copy` / click line / `Ctrl+C`, `Esc` to close) |
+| Multi-line commit body | Click **`Body`** next to `Amend` (or paste multi-line text into Subject) |
 | Open commit on web | Click commit hash badge or external-link icon |
 | Toggle from anywhere | `Ctrl + Alt + G` |
 | Close popover / diff / collapse | `Esc` |
