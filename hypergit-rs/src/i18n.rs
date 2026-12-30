@@ -233,7 +233,7 @@ pub fn tr<'a>(language: &str, source: &'a str) -> &'a str {
         "OLED is dark-only" => "OLED는 어두운 모드만 지원합니다",
         "Switch to HyperGlass, Liquid, Obsidian, or Solid for Light mode." => "밝은 모드를 사용하려면 HyperGlass, Liquid, Obsidian 또는 Solid로 전환하세요.",
         "Custom theme saved!" => "사용자 지정 테마가 저장되었습니다!",
-        "6-token theme saved to %APPDATA%\\hypergit\themes" => "6개 디자인 토큰 테마를 %APPDATA%\\hypergit\themes에 저장했습니다",
+        "6-token theme saved to %APPDATA%\\hypergit\\themes" => "6개 디자인 토큰 테마를 %APPDATA%\\hypergit\\themes에 저장했습니다",
         "Motion set to {}" => "애니메이션을 {}(으)로 설정했습니다",
         "Auto-hide enabled" => "자동 숨기기 켜짐",
         "Auto-hide disabled" => "자동 숨기기 꺼짐",
@@ -285,6 +285,19 @@ pub fn format(language: &str, template: &str, arguments: &[&str]) -> String {
     result
 }
 
+/// Keep already-translated interface messages separate from raw operation diagnostics.
+pub enum ToastMessage {
+    Ui(String),
+    Diagnostic(String),
+}
+
+pub fn toast_message(language: &str, ok: bool, message: ToastMessage) -> (String, String) {
+    match message {
+        ToastMessage::Ui(title) => (title, String::new()),
+        ToastMessage::Diagnostic(diagnostic) => result_message(language, ok, diagnostic),
+    }
+}
+
 /// Korean summary with the original backend message kept byte-for-byte as detail.
 /// For other locales, retain the pre-localization title and empty detail.
 pub fn result_message(language: &str, ok: bool, diagnostic: String) -> (String, String) {
@@ -315,6 +328,38 @@ mod tests {
         assert_eq!(format("ko-KR", "Stashes ({})", &["3"]), "스태시(3)");
         assert_eq!(format("en", "{} lines", &["3"]), "3 lines");
         assert_eq!(format("ko", "Detected: {} · {} files", &["name{}", "6"]), "감지됨: name{} · 파일 6개");
+    }
+
+    #[test]
+    fn toast_distinguishes_ui_messages_from_raw_diagnostics() {
+        for source in ["Open a valid folder first.", "Could not launch default browser."] {
+            let title = tr("ko-KR", source).to_string();
+            assert_eq!(
+                toast_message("ko-KR", false, ToastMessage::Ui(title.clone())),
+                (title, String::new())
+            );
+            assert_eq!(
+                toast_message("en", false, ToastMessage::Ui(source.to_string())),
+                (source.to_string(), String::new())
+            );
+        }
+        let diagnostic = r"fatal: C:\repo\file{}: permission denied".to_string();
+        assert_eq!(
+            toast_message("ko-KR", false, ToastMessage::Diagnostic(diagnostic.clone())),
+            ("작업 실패".to_string(), diagnostic.clone())
+        );
+        assert_eq!(
+            toast_message("en", false, ToastMessage::Diagnostic(diagnostic.clone())),
+            (diagnostic, String::new())
+        );
+    }
+
+    #[test]
+    fn custom_theme_saved_toast_preserves_windows_path() {
+        let source = r"6-token theme saved to %APPDATA%\hypergit\themes";
+        assert_eq!(tr("en", source), source);
+        assert_eq!(tr("ko-KR", source), r"6개 디자인 토큰 테마를 %APPDATA%\hypergit\themes에 저장했습니다");
+        assert!(!tr("ko-KR", source).contains('\t'));
     }
 
     #[test]
