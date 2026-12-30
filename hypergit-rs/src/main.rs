@@ -250,6 +250,8 @@ fn main() {
                 let mut enter_since: Option<Instant> = None;
                 let mut leave_since: Option<Instant> = None;
                 let mut diff_leave_since: Option<Instant> = None;
+                let mut diff_was_hovered = false;
+                let mut last_diff_hwnd: isize = 0;
                 let mut last_pull: f32 = 0.0;
                 let mut last_orb_hov: f32 = 0.0;
                 let mut last_drag_pt: (i32, i32) = (i32::MIN, i32::MIN);
@@ -281,19 +283,27 @@ fn main() {
                             }
                             if v.is_hold_preview_active() {
                                 let pinned = v.is_hold_popup_pinned(cx);
-                                let over_popup = v
-                                    .hold_popup_hwnd(cx)
-                                    .map(|ph| {
-                                        let (pl, pt, pr, pb) = win::platform::window_rect(ph);
-                                        let pad = (6.0 * scale).round() as i32;
-                                        pr > pl
-                                            && pb > pt
-                                            && cx_px >= pl - pad
-                                            && cx_px <= pr + pad
-                                            && cy_px >= pt - pad
-                                            && cy_px <= pb + pad
-                                    })
-                                    .unwrap_or(false);
+                                let cur_diff_hwnd = v.hold_popup_hwnd(cx).unwrap_or(0);
+                                if cur_diff_hwnd != last_diff_hwnd {
+                                    last_diff_hwnd = cur_diff_hwnd;
+                                    diff_was_hovered = false;
+                                    diff_leave_since = None;
+                                }
+                                let over_popup = if cur_diff_hwnd != 0 {
+                                    let (pl, pt, pr, pb) = win::platform::window_rect(cur_diff_hwnd);
+                                    let pad = (6.0 * scale).round() as i32;
+                                    pr > pl
+                                        && pb > pt
+                                        && cx_px >= pl - pad
+                                        && cx_px <= pr + pad
+                                        && cy_px >= pt - pad
+                                        && cy_px <= pb + pad
+                                } else {
+                                    false
+                                };
+                                if over_popup {
+                                    diff_was_hovered = true;
+                                }
                                 if !pinned {
                                     if over_popup {
                                         v.pin_hold_preview(cx);
@@ -306,13 +316,15 @@ fn main() {
                                     return;
                                 } else {
                                     over_pinned_diff = over_popup;
-                                    if v.cfg.diff_auto_unpin_on_leave {
+                                    if v.cfg.diff_auto_unpin_on_leave && diff_was_hovered {
                                         if over_popup {
                                             diff_leave_since = None;
                                         } else {
                                             let start = *diff_leave_since.get_or_insert(now);
                                             if now.duration_since(start) >= Duration::from_millis(420) {
                                                 diff_leave_since = None;
+                                                diff_was_hovered = false;
+                                                last_diff_hwnd = 0;
                                                 v.end_hold_preview(cx);
                                             }
                                         }
@@ -322,6 +334,8 @@ fn main() {
                                 }
                             } else {
                                 diff_leave_since = None;
+                                diff_was_hovered = false;
+                                last_diff_hwnd = 0;
                             }
 
                             // ---- 0b. Active Liquid Glass magnifier slider drag ----

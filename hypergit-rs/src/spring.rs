@@ -187,8 +187,6 @@ pub struct IslandRig {
     /// Smooth tab pane crossfade + directional micro-slide (0.0 -> 1.0).
     pub tab_fade: Motion,
     pub tab_dir: f32,
-    /// Diff viewer slide-over drawer (0.0 -> 1.0).
-    pub diff_drawer: Motion,
     /// Active popover (repo/branch switcher) bloom (0.0 -> 1.0).
     pub popover: Motion,
     /// Rich notification banner float-in (0.0 -> 1.0 with Apple bounce).
@@ -233,7 +231,6 @@ impl IslandRig {
             tab_index: Motion::at(SpringSpec::new(34.0, 0.80), start_tab_idx),
             tab_fade: Motion::at(SpringSpec::new(36.0, 0.94), 1.0),
             tab_dir: 1.0,
-            diff_drawer: Motion::at(SpringSpec::new(30.0, 0.88), 0.0),
             popover: Motion::at(SpringSpec::new(36.0, 0.80), 0.0),
             toast: Motion::at(SpringSpec::new(26.0, 0.68), 0.0),
             celebrate: Motion::at(SpringSpec::new(9.5, 0.78), 1.0),
@@ -315,11 +312,6 @@ impl IslandRig {
             self.tab_index.set_target(next, now, animate);
             self.tab_fade.snap_and_animate(0.0, 1.0, SpringSpec::new(36.0, 0.94), now, animate);
         }
-    }
-
-    pub fn set_diff_open(&mut self, open: bool, preset: MotionPreset) {
-        let now = self.now();
-        self.diff_drawer.set_target(if open { 1.0 } else { 0.0 }, now, preset != MotionPreset::Reduced);
     }
 
     pub fn set_popover_open(&mut self, open: bool, preset: MotionPreset) {
@@ -431,7 +423,6 @@ impl IslandRig {
             || self.content.is_moving()
             || self.tab_index.is_moving()
             || self.tab_fade.is_moving()
-            || self.diff_drawer.is_moving()
             || self.popover.is_moving()
             || self.toast.is_moving()
             || self.celebrate.is_moving()

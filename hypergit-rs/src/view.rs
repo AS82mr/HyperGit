@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,7 +12,7 @@ use gpui_kit::*;
 use crate::auth::{self, AuthStatus};
 use crate::config::{self, Config, DockMode};
 use crate::diff_popup::{HoldDiffView, POPUP_H, POPUP_W};
-use crate::git::{self, BranchInfo, CommitInfo, FileItem, FileSection, OpResult, RepoStatus, StashInfo};
+use crate::git::{self, BranchInfo, CommitInfo, FileItem, FileSection, OpResult, RepoQuickSummary, RepoStatus, StashInfo};
 use crate::hub_client::HubClient;
 use crate::i18n::ToastMessage;
 use crate::look::LookWatcher;
@@ -84,13 +85,6 @@ fn dock_peek_mode(mode: DockMode) -> bool {
 enum ChangeRow {
     Header { title: &'static str, count: usize, section: FileSection },
     File(FileItem),
-}
-
-#[derive(Clone, Debug)]
-struct DiffState {
-    path: String,
-    staged: bool,
-    lines: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,6 +301,9 @@ pub struct HyperGitView {
     busy: bool,
 
     recent_repos: Vec<RecentRepo>,
+    repo_summaries: HashMap<String, RepoQuickSummary>,
+    repo_summaries_loading: bool,
+    repo_summaries_gen: u64,
     branches: Vec<BranchInfo>,
     commits: Vec<CommitInfo>,
     loading_history: bool,
@@ -319,7 +316,6 @@ pub struct HyperGitView {
 
     repo_popover: bool,
     branch_popover: bool,
-    diff: Option<DiffState>,
     confirm: Option<(String, ConfirmAction)>,
     toast: Option<Toast>,
     amend: bool,
@@ -468,6 +464,9 @@ impl HyperGitView {
             loading_repo: true,
             busy: false,
             recent_repos: Vec::new(),
+            repo_summaries: HashMap::new(),
+            repo_summaries_loading: false,
+            repo_summaries_gen: 0,
             branches: Vec::new(),
             commits: Vec::new(),
             loading_history: !initial_dir.is_empty(),
@@ -479,7 +478,6 @@ impl HyperGitView {
             last_hub_sig: String::new(),
             repo_popover: false,
             branch_popover: false,
-            diff: None,
             confirm: None,
             toast: None,
             amend: false,
@@ -637,7 +635,6 @@ impl HyperGitView {
         any_input_focused
             || self.repo_popover
             || self.branch_popover
-            || self.diff.is_some()
             || self.confirm.is_some()
             || self.hold_preview_active
             || self.publish_popup.is_some()
@@ -1151,6 +1148,12 @@ impl HyperGitView {
                         let changed_repo = repo_root != prev_root;
                         v.active_dir = active_dir;
                         v.repo_root = repo_root;
+                        if let Some(ref s) = status {
+                            let key = Config::norm_repo_key(&v.repo_root);
+                            if !key.is_empty() {
+                                v.repo_summaries.insert(key, RepoQuickSummary::from_repo_status(s));
+                            }
+                        }
                         v.git_status = status;
                         v.rebuild_flat_rows();
                         v.loading_repo = false;
@@ -1159,7 +1162,6 @@ impl HyperGitView {
                             v.expanded_commit = None;
                             v.expanded_commit_show_all = false;
                             v.loading_history = !v.repo_root.is_empty();
-                            v.diff = None;
                             v.confirm = None;
                             v.amend = false;
                             v.commits.clear();
@@ -1186,7 +1188,6 @@ impl HyperGitView {
         self.expanded_commit = None;
         self.expanded_commit_show_all = false;
         self.loading_history = !new_root.is_empty();
-        self.diff = None;
         self.confirm = None;
         self.amend = false;
         self.commits.clear();
@@ -1217,6 +1218,12 @@ impl HyperGitView {
                     return;
                 }
                 v.git_status = st;
+                if let Some(ref s) = v.git_status {
+                    let key = Config::norm_repo_key(&v.repo_root);
+                    if !key.is_empty() {
+                        v.repo_summaries.insert(key, RepoQuickSummary::from_repo_status(s));
+                    }
+                }
                 v.rebuild_flat_rows();
                 v.loading_repo = false;
                 if v.cfg.sync_dcislands_hub {
@@ -1419,34 +1426,61 @@ impl HyperGitView {
         .detach();
     }
 
-    fn open_diff(&mut self, item: &FileItem, cx: &mut Context<Self>) {
-        let root = self.repo_root.clone();
-        let path = item.path.clone();
-        let path_for_state = item.path.clone();
-        let staged = item.section == FileSection::Staged;
-        let untracked = item.section == FileSection::Untracked;
+    fn refresh_repo_summaries(&mut self, cx: &mut Context<Self>) {
+        let mut seen = std::collections::HashSet::new();
+        let mut paths = Vec::new();
+        let mut push_p = |raw: &str| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let key = Config::norm_repo_key(trimmed);
+            if key.is_empty() || seen.contains(&key) || !Path::new(trimmed).is_dir() {
+                return;
+            }
+            seen.insert(key);
+            paths.push(trimmed.to_string());
+        };
+        for r in &self.cfg.pinned_repos {
+            push_p(r);
+        }
+        for r in &self.recent_repos {
+            push_p(&r.path);
+        }
+        for r in &self.cfg.recent_repos {
+            push_p(r);
+        }
+        if !self.repo_root.is_empty() {
+            push_p(&self.repo_root);
+        }
+        if paths.is_empty() {
+            self.repo_summaries_loading = false;
+            return;
+        }
+        self.repo_summaries_gen = self.repo_summaries_gen.wrapping_add(1);
+        let my_gen = self.repo_summaries_gen;
+        self.repo_summaries_loading = true;
+        cx.notify();
         cx.spawn(async move |this, cx| {
-            let diff_txt = cx
+            let results = cx
                 .background_executor()
-                .spawn(async move { git::get_diff(&root, &path, staged, untracked) })
+                .spawn(async move { git::get_repos_quick_summaries(paths) })
                 .await;
             let _ = this.update(cx, |v, cx| {
-                v.diff = Some(DiffState {
-                    path: path_for_state,
-                    staged,
-                    lines: diff_txt.lines().map(|l| l.to_string()).collect(),
-                });
-                let preset = v.motion_preset();
-                v.rig.set_diff_open(true, preset);
+                if v.repo_summaries_gen != my_gen {
+                    return;
+                }
+                for (path, sum) in results {
+                    let key = Config::norm_repo_key(&path);
+                    if !key.is_empty() {
+                        v.repo_summaries.insert(key, sum);
+                    }
+                }
+                v.repo_summaries_loading = false;
                 cx.notify();
             });
         })
         .detach();
-    }
-
-    fn close_diff(&mut self, cx: &mut Context<Self>) {
-        self.rig.set_diff_open(false, self.motion_preset());
-        cx.notify();
     }
 
     pub fn on_publish_closed(&mut self, cx: &mut Context<Self>) {
@@ -1589,7 +1623,7 @@ impl HyperGitView {
         cx.notify();
     }
 
-    fn open_hold_popup_shell(&mut self, title: String, badge: String, subtitle: String, cx: &mut Context<Self>) -> u64 {
+    fn open_hold_popup_shell(&mut self, title: String, badge: String, subtitle: String, start_pinned: bool, cx: &mut Context<Self>) -> u64 {
         self.hold_preview_gen = self.hold_preview_gen.wrapping_add(1);
         let my_gen = self.hold_preview_gen;
         self.hold_preview_active = true;
@@ -1620,7 +1654,7 @@ impl HyperGitView {
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,
-            focus: false,
+            focus: start_pinned,
             show: true,
             inactive_frame_interval: None,
             low_power_frame_interval: None,
@@ -1641,8 +1675,12 @@ impl HyperGitView {
                 .unwrap_or(0);
             let sc = window.scale_factor();
             window.set_background_appearance(WindowBackgroundAppearance::Transparent);
-            platform::init_popup_async(hwnd_raw, cur_x, cur_y, lw, lh, sc);
-            cx.new(|cx| HoldDiffView::new(hwnd_raw, title, badge, subtitle, pal, reduced, cx))
+            if start_pinned {
+                platform::init_modal_async(hwnd_raw, cur_x, cur_y, lw, lh, sc);
+            } else {
+                platform::init_popup_async(hwnd_raw, cur_x, cur_y, lw, lh, sc);
+            }
+            cx.new(|cx| HoldDiffView::new(hwnd_raw, title, badge, subtitle, pal, reduced, start_pinned, window, cx))
         });
 
         cx.spawn(async move |this, cx| {
@@ -1650,7 +1688,7 @@ impl HyperGitView {
                 return;
             };
             let _ = this.update(cx, |v, cx| {
-                if v.hold_preview_gen != my_gen || !v.hold_preview_active || !platform::is_left_mouse_down() {
+                if v.hold_preview_gen != my_gen || !v.hold_preview_active || (!start_pinned && !platform::is_left_mouse_down()) {
                     let _ = handle.update(cx, |_, w, _| w.remove_window());
                     if v.hold_preview_gen == my_gen {
                         v.hold_preview_active = false;
@@ -1675,6 +1713,7 @@ impl HyperGitView {
             base,
             commit_short.clone(),
             format!("{path}  ·  Commit {commit_short}"),
+            false,
             cx,
         );
         cx.spawn(async move |this, cx| {
@@ -1706,7 +1745,7 @@ impl HyperGitView {
         .detach();
     }
 
-    fn start_hold_working_diff(&mut self, item: FileItem, cx: &mut Context<Self>) {
+    fn open_working_diff_popup(&mut self, item: FileItem, start_pinned: bool, cx: &mut Context<Self>) {
         let root = self.repo_root.clone();
         if root.is_empty() {
             return;
@@ -1721,7 +1760,7 @@ impl HyperGitView {
         let path = item.path.clone();
         let staged = item.section == FileSection::Staged;
         let untracked = item.section == FileSection::Untracked;
-        let my_gen = self.open_hold_popup_shell(base, self.palette.tr(badge).into(), path.clone(), cx);
+        let my_gen = self.open_hold_popup_shell(base, self.palette.tr(badge).into(), path.clone(), start_pinned, cx);
         cx.spawn(async move |this, cx| {
             let txt = cx
                 .background_executor()
@@ -2042,7 +2081,7 @@ impl HyperGitView {
                     .hover(|s| s.bg(p.surface_hover).border_color(p.border))
                     .active(|s| s.bg(p.surface_active))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_diff(&it_diff, cx);
+                        this.open_working_diff_popup(it_diff.clone(), true, cx);
                     }))
                     .child(
                         div()
@@ -2096,7 +2135,7 @@ impl HyperGitView {
                                     .hover(move |s| s.bg(hov).border_color(hov_bdr))
                                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.start_hold_working_diff(it_hold.clone(), cx);
+                                        this.open_working_diff_popup(it_hold.clone(), false, cx);
                                     }))
                                     .on_click(|_, _, cx| {
                                         cx.stop_propagation();
@@ -4556,7 +4595,6 @@ impl HyperGitView {
         tab_x: f32,
         tab_vel: f32,
         tab_fade: f32,
-        diff_t: f32,
         pop_t: f32,
         toast_t: f32,
         celeb_t: f32,
@@ -4673,6 +4711,9 @@ impl HyperGitView {
                                 this.branch_popover = false;
                                 let open = this.repo_popover;
                                 this.rig.set_popover_open(open, this.motion_preset());
+                                if open {
+                                    this.refresh_repo_summaries(cx);
+                                }
                                 cx.notify();
                             }))
                             .child(
@@ -4971,8 +5012,9 @@ impl HyperGitView {
                 };
 
                 // Build unified deduplicated repo list from tracker + saved recents + pinned
+                let include_untr = self.cfg.show_untracked;
                 let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-                let mut all_repos: Vec<(String, String, bool, Option<String>)> = Vec::new();
+                let mut all_repos: Vec<(usize, String, String, bool, Option<String>, Option<RepoQuickSummary>)> = Vec::new();
                 let mut push_repo = |raw: &str, name_hint: Option<&str>| {
                     let trimmed = raw.trim();
                     if trimmed.is_empty() {
@@ -4985,7 +5027,7 @@ impl HyperGitView {
                     if !Path::new(trimmed).is_dir() {
                         return;
                     }
-                    seen.insert(key);
+                    seen.insert(key.clone());
                     let nm = name_hint
                         .filter(|s| !s.is_empty())
                         .map(|s| s.to_string())
@@ -4993,7 +5035,9 @@ impl HyperGitView {
                         .unwrap_or_else(|| trimmed.to_string());
                     let pinned = self.cfg.is_repo_pinned(trimmed);
                     let group = self.cfg.repo_group(trimmed).map(|s| s.to_string());
-                    all_repos.push((nm, trimmed.to_string(), pinned, group));
+                    let sum = self.repo_summaries.get(&key).cloned();
+                    let orig_idx = all_repos.len();
+                    all_repos.push((orig_idx, nm, trimmed.to_string(), pinned, group, sum));
                 };
                 for r in &self.cfg.pinned_repos {
                     push_repo(r, None);
@@ -5007,12 +5051,36 @@ impl HyperGitView {
                 if !self.repo_root.is_empty() {
                     push_repo(&self.repo_root, None);
                 }
-                // Pinned/starred float to top; preserve relative recency otherwise
-                all_repos.sort_by(|a, b| b.2.cmp(&a.2));
+                // Attention-first sorting: dirty repos (highest pending first) -> ahead/behind -> clean -> scanning; pinned first within each tier.
+                all_repos.sort_by(|a, b| {
+                    repo_sort_key(a.3, a.5.as_ref(), include_untr, a.0)
+                        .cmp(&repo_sort_key(b.3, b.5.as_ref(), include_untr, b.0))
+                });
+
+                let mut dirty_repo_cnt = 0usize;
+                let mut clean_repo_cnt = 0usize;
+                for (_, _, _, _, _, sum) in &all_repos {
+                    if let Some(s) = sum {
+                        if s.needs_attention(include_untr) {
+                            dirty_repo_cnt += 1;
+                        } else {
+                            clean_repo_cnt += 1;
+                        }
+                    }
+                }
+                let header_summary_txt = if self.repo_summaries_loading && dirty_repo_cnt == 0 && clean_repo_cnt == 0 {
+                    p.tr("Scanning…").to_string()
+                } else if dirty_repo_cnt == 0 && clean_repo_cnt > 0 {
+                    p.tr("All clean").to_string()
+                } else if dirty_repo_cnt > 0 || clean_repo_cnt > 0 {
+                    format!("{dirty_repo_cnt} dirty · {clean_repo_cnt} clean")
+                } else {
+                    String::new()
+                };
 
                 let filtered: Vec<_> = all_repos
                     .into_iter()
-                    .filter(|(nm, path, pinned, grp)| {
+                    .filter(|(_, nm, path, pinned, grp, _)| {
                         let pass_filter = match active_filter.as_str() {
                             "all" => true,
                             "starred" => *pinned,
@@ -5069,7 +5137,26 @@ impl HyperGitView {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(5.0))
-                                .child(div().text_size(p.fs(11.4)).font_weight(FontWeight::BOLD).text_color(p.text_dim).child(p.tr("Repositories")))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(div().text_size(p.fs(11.4)).font_weight(FontWeight::BOLD).text_color(p.text_dim).child(p.tr("Repositories")))
+                                        .when(!header_summary_txt.is_empty(), |r| {
+                                            r.child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(99.0))
+                                                    .bg(if dirty_repo_cnt > 0 { p.warn_bg } else { p.ok_bg })
+                                                    .text_color(if dirty_repo_cnt > 0 { p.warn } else { p.ok })
+                                                    .text_size(px(9.2))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(header_summary_txt.clone()),
+                                            )
+                                        }),
+                                )
                                 .child(
                                     div()
                                         .flex()
@@ -5175,7 +5262,7 @@ impl HyperGitView {
                                             .child(p.tr("No matching repositories")),
                                     )
                                 })
-                                .children(filtered.into_iter().enumerate().map(|(i, (rname, rpath, pinned, grp))| {
+                                .children(filtered.into_iter().enumerate().map(|(i, (_, rname, rpath, pinned, grp, sum_opt))| {
                                     let rp_click = rpath.clone();
                                     let rp_star = rpath.clone();
                                     let rp_grp = rpath.clone();
@@ -5184,6 +5271,43 @@ impl HyperGitView {
                                     let grp_lbl = grp.unwrap_or_else(|| p.tr("+ Tag").into());
                                     let hov_tag = p.surface_active;
                                     let hov_tag_bdr = p.accent_border;
+                                    let (dot_col, branch_opt, ab_txt, pill_opt) = match sum_opt {
+                                        Some(ref s) => {
+                                            let pend = s.pending_count(include_untr);
+                                            let mut ab = String::new();
+                                            if s.ahead > 0 {
+                                                ab.push_str(&format!("↑{}", s.ahead));
+                                            }
+                                            if s.behind > 0 {
+                                                if !ab.is_empty() {
+                                                    ab.push(' ');
+                                                }
+                                                ab.push_str(&format!("↓{}", s.behind));
+                                            }
+                                            let pill = if pend > 0 {
+                                                Some((p.tr_format("{} pending", &[&pend.to_string()]), p.warn, p.warn_bg))
+                                            } else if !ab.is_empty() {
+                                                Some((ab.clone(), p.accent, p.accent_soft))
+                                            } else {
+                                                Some((p.tr("Clean").to_string(), p.ok, p.ok_bg))
+                                            };
+                                            let dc = if pend > 0 {
+                                                p.warn
+                                            } else if !ab.is_empty() {
+                                                p.accent
+                                            } else {
+                                                p.ok
+                                            };
+                                            let br = if s.branch.is_empty() { None } else { Some(s.branch.clone()) };
+                                            (dc, br, ab, pill)
+                                        }
+                                        None => (p.text_muted, None, String::new(), None),
+                                    };
+                                    let sub_txt = if !ab_txt.is_empty() && sum_opt.as_ref().map(|s| s.pending_count(include_untr) > 0).unwrap_or(false) {
+                                        format!("{} · {ab_txt}", display_path(&rpath))
+                                    } else {
+                                        display_path(&rpath)
+                                    };
                                     div()
                                         .id(ElementId::Name(format!("rp-{i}").into()))
                                         .px(px(7.0))
@@ -5192,7 +5316,7 @@ impl HyperGitView {
                                         .bg(if active { p.accent_soft } else { Hsla::from(rgba(0)) })
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.5))
+                                        .gap(px(6.0))
                                         .cursor_pointer()
                                         .hover(|s| s.bg(p.surface_hover))
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -5221,6 +5345,7 @@ impl HyperGitView {
                                                 cx.notify();
                                             }),
                                         ))
+                                        .child(div().w(px(7.0)).h(px(7.0)).flex_shrink_0().rounded(px(99.0)).bg(dot_col))
                                         .child(
                                             div()
                                                 .flex_1()
@@ -5229,20 +5354,56 @@ impl HyperGitView {
                                                 .flex_col()
                                                 .child(
                                                     div()
-                                                        .text_size(p.fs(11.8))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(if active { p.accent } else { p.text })
-                                                        .truncate()
-                                                        .child(rname),
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .min_w_0()
+                                                        .child(
+                                                            div()
+                                                                .text_size(p.fs(11.6))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(if active { p.accent } else { p.text })
+                                                                .truncate()
+                                                                .child(rname),
+                                                        )
+                                                        .when_some(branch_opt, |br_row, br| {
+                                                            br_row.child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .px(px(4.5))
+                                                                    .py(px(0.5))
+                                                                    .rounded(px(4.5))
+                                                                    .bg(p.input_bg)
+                                                                    .text_size(px(8.8))
+                                                                    .text_color(p.text_muted)
+                                                                    .max_w(px(76.0))
+                                                                    .truncate()
+                                                                    .child(br),
+                                                            )
+                                                        }),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(p.fs(9.8))
+                                                        .text_size(p.fs(9.6))
                                                         .text_color(p.text_muted)
                                                         .truncate()
-                                                        .child(display_path(&rpath)),
+                                                        .child(sub_txt),
                                                 ),
                                         )
+                                        .when_some(pill_opt, |row, (plbl, pfg, pbg)| {
+                                            row.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(5.5))
+                                                    .py(px(1.5))
+                                                    .rounded(px(6.0))
+                                                    .bg(pbg)
+                                                    .text_color(pfg)
+                                                    .text_size(px(9.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(plbl),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .id(ElementId::Name(format!("rp-grp-{i}").into()))
@@ -5334,74 +5495,6 @@ impl HyperGitView {
                                 .child(vec_icon(IconName::GitBranch, 12.0, if cur { p.accent } else { p.text_muted }))
                                 .child(div().text_size(p.fs(12.0)).text_color(if cur { p.accent } else { p.text }).child(b.name.clone()))
                         })),
-                )
-            })
-            // Animated Slide-Over Diff Viewer Drawer!
-            .when_some(self.diff.as_ref().filter(|_| diff_t > 0.01), |el, d| {
-                let d_path = d.path.clone();
-                let d_staged = d.staged;
-                let slide_x = (1.0 - diff_t.clamp(0.0, 1.0)) * 414.0;
-                el.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(px(slide_x))
-                        .w(px(414.0))
-                        .opacity(diff_t.clamp(0.0, 1.0))
-                        .rounded(px(22.0))
-                        .bg(p.popover_bg)
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .p(px(12.0))
-                                .border_b_1()
-                                .border_color(p.border)
-                                .child(self.icon_btn("diff-back", IconName::ChevronLeft, p.text, false, cx.listener(|this, _, _, cx| {
-                                    this.close_diff(cx);
-                                })))
-                                .child(div().flex_1().min_w_0().truncate().text_size(p.fs(12.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(d.path.clone()))
-                                .child(self.chip_btn("diff-toggle-stage", Some(if d.staged { IconName::Minus } else { IconName::Plus }), if d.staged { p.tr("Unstage") } else { p.tr("Stage") }, true, false, cx.listener(move |this, _, _, cx| {
-                                    let (r, fp) = (this.repo_root.clone(), d_path.clone());
-                                    this.close_diff(cx);
-                                    this.run_git_op(cx, move || if d_staged { git::unstage_file(&r, &fp) } else { git::stage_file(&r, &fp) }, false, false);
-                                }))),
-                        )
-                        .child(
-                            div()
-                                .id("diff-scroll")
-                                .flex_1()
-                                .min_h_0()
-                                .rounded_b(px(21.0))
-                                .overflow_y_scroll()
-                                .py(px(8.0))
-                                .children(d.lines.iter().take(600).map(|ln| {
-                                    let (bg, fg) = if ln.starts_with("@@") {
-                                        (Hsla::from(rgba(0)), p.hunk)
-                                    } else if ln.starts_with("+++") || ln.starts_with("---") || ln.starts_with("diff ") || ln.starts_with("index ") {
-                                        (Hsla::from(rgba(0)), p.text_muted)
-                                    } else if ln.starts_with('+') {
-                                        (p.ok_bg, p.ok)
-                                    } else if ln.starts_with('-') {
-                                        (p.danger_bg, p.danger)
-                                    } else {
-                                        (Hsla::from(rgba(0)), p.text_dim)
-                                    };
-                                    div()
-                                        .px(px(12.0))
-                                        .py(px(1.5))
-                                        .bg(bg)
-                                        .text_color(fg)
-                                        .text_size(p.fs(11.0))
-                                        .child(if ln.is_empty() { " ".to_string() } else { ln.clone() })
-                                })),
-                        ),
                 )
             })
             // Confirm Bar
@@ -5639,7 +5732,6 @@ impl Render for HyperGitView {
         let tab_x = self.rig.tab_index.sample(now);
         let tab_vel = self.rig.tab_index.remaining_delta(now).min(1.0);
         let tab_fade = self.rig.tab_fade.sample(now);
-        let diff_t = self.rig.diff_drawer.sample(now);
         let pop_t = self.rig.popover.sample(now);
         let toast_t = self.rig.toast.sample(now);
         let celeb_t = self.rig.celebrate.sample(now);
@@ -5651,9 +5743,6 @@ impl Render for HyperGitView {
         let op_val = self.rig.glass_opacity.sample(now);
         let sh_val = self.rig.glass_sheen.sample(now);
 
-        if diff_t <= 0.01 && !self.rig.diff_drawer.is_moving() && self.rig.diff_drawer.target() == 0.0 {
-            self.diff = None;
-        }
         if toast_t <= 0.01 && !self.rig.toast.is_moving() && self.rig.toast.target() == 0.0 {
             self.toast = None;
         }
@@ -5705,8 +5794,6 @@ impl Render for HyperGitView {
             .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
                 if this.confirm.is_some() {
                     this.confirm = None;
-                } else if this.diff.is_some() {
-                    this.close_diff(cx);
                 } else if this.repo_popover || this.branch_popover {
                     this.repo_popover = false;
                     this.branch_popover = false;
@@ -6164,7 +6251,7 @@ impl Render for HyperGitView {
                             .top(px((cur_h - target_h) * 0.5))
                             .w(px(target_w))
                             .h(px(target_h))
-                            .child(self.render_panel(w_clamped, content_alpha, tab_x, tab_vel, tab_fade, diff_t, pop_t, toast_t, celeb_t, surf_x, mode_x, mot_x, dock_x, op_val, sh_val, commit_focused, cx)),
+                            .child(self.render_panel(w_clamped, content_alpha, tab_x, tab_vel, tab_fade, pop_t, toast_t, celeb_t, surf_x, mode_x, mot_x, dock_x, op_val, sh_val, commit_focused, cx)),
                     )
                 }),
         );
@@ -6176,5 +6263,53 @@ impl Render for HyperGitView {
             window.request_animation_frame();
         }
         out_root
+    }
+}
+
+pub(crate) fn repo_sort_key(
+    pinned: bool,
+    summary: Option<&RepoQuickSummary>,
+    include_untracked: bool,
+    orig_idx: usize,
+) -> (u8, bool, std::cmp::Reverse<usize>, usize) {
+    let (tier, mag) = match summary {
+        Some(s) => {
+            let pend = s.pending_count(include_untracked);
+            if pend > 0 {
+                (0u8, pend)
+            } else if s.ahead + s.behind > 0 {
+                (1u8, s.ahead + s.behind)
+            } else {
+                (2u8, 0)
+            }
+        }
+        None => (3u8, 0),
+    };
+    (tier, !pinned, std::cmp::Reverse(mag), orig_idx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::repo_sort_key;
+    use crate::git::RepoQuickSummary;
+
+    #[test]
+    fn repo_sort_key_orders_dirty_then_ahead_then_clean_then_unknown() {
+        let dirty_2 = RepoQuickSummary { unstaged: 2, ..Default::default() };
+        let dirty_7 = RepoQuickSummary { staged: 3, unstaged: 4, ..Default::default() };
+        let ahead_1 = RepoQuickSummary { ahead: 1, ..Default::default() };
+        let clean = RepoQuickSummary::default();
+
+        let mut items = vec![
+            ("unknown", false, None, 0),
+            ("clean_pin", true, Some(&clean), 1),
+            ("ahead", false, Some(&ahead_1), 2),
+            ("dirty_2", false, Some(&dirty_2), 3),
+            ("dirty_7", false, Some(&dirty_7), 4),
+            ("dirty_2_pin", true, Some(&dirty_2), 5),
+        ];
+        items.sort_by_key(|(_, p, s, idx)| repo_sort_key(*p, *s, true, *idx));
+        let names: Vec<&str> = items.into_iter().map(|(n, ..)| n).collect();
+        assert_eq!(names, vec!["dirty_2_pin", "dirty_7", "dirty_2", "ahead", "clean_pin", "unknown"]);
     }
 }

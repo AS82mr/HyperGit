@@ -47,6 +47,42 @@ impl RepoStatus {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RepoQuickSummary {
+    pub branch: String,
+    pub staged: usize,
+    pub unstaged: usize,
+    pub untracked: usize,
+    pub conflicted: usize,
+    pub ahead: usize,
+    pub behind: usize,
+}
+
+impl RepoQuickSummary {
+    pub fn pending_count(&self, include_untracked: bool) -> usize {
+        self.staged
+            + self.unstaged
+            + self.conflicted
+            + if include_untracked { self.untracked } else { 0 }
+    }
+
+    pub fn needs_attention(&self, include_untracked: bool) -> bool {
+        self.pending_count(include_untracked) > 0 || self.ahead > 0 || self.behind > 0
+    }
+
+    pub fn from_repo_status(st: &RepoStatus) -> Self {
+        Self {
+            branch: st.branch.clone(),
+            staged: st.staged.len(),
+            unstaged: st.unstaged.len(),
+            untracked: st.untracked.len(),
+            conflicted: st.conflicted.len(),
+            ahead: st.ahead,
+            behind: st.behind,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct BranchInfo {
     pub name: String,
@@ -222,6 +258,99 @@ fn detect_in_progress(root: &str) -> String {
 
 fn fs_read(p: &Path) -> std::io::Result<String> {
     std::fs::read_to_string(p)
+}
+
+pub fn get_repo_quick_summary(root: &str) -> Option<RepoQuickSummary> {
+    let out = run_git(&["status", "--porcelain=v2", "--branch", "-uall", "-z"], Some(root)).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let mut sum = RepoQuickSummary {
+        branch: "(detached)".into(),
+        ..Default::default()
+    };
+    let mut tokens = raw.split('\0');
+    while let Some(entry) = tokens.next() {
+        if entry.is_empty() {
+            continue;
+        }
+        if let Some(rest) = entry.strip_prefix("# branch.head ") {
+            sum.branch = rest.trim().to_string();
+        } else if let Some(rest) = entry.strip_prefix("# branch.ab ") {
+            for p in rest.split_whitespace() {
+                if let Some(n) = p.strip_prefix('+') {
+                    sum.ahead = n.parse().unwrap_or(0);
+                } else if let Some(n) = p.strip_prefix('-') {
+                    sum.behind = n.parse().unwrap_or(0);
+                }
+            }
+        } else if entry.starts_with("1 ") {
+            let parts: Vec<&str> = entry.splitn(9, ' ').collect();
+            if parts.len() == 9 {
+                let xy = parts[1].as_bytes();
+                if xy.len() >= 2 {
+                    if xy[0] != b'.' {
+                        sum.staged += 1;
+                    }
+                    if xy[1] != b'.' {
+                        sum.unstaged += 1;
+                    }
+                }
+            }
+        } else if entry.starts_with("2 ") {
+            let _orig = tokens.next();
+            let parts: Vec<&str> = entry.splitn(10, ' ').collect();
+            if parts.len() == 10 {
+                let xy = parts[1].as_bytes();
+                if xy.len() >= 2 {
+                    if xy[0] != b'.' {
+                        sum.staged += 1;
+                    }
+                    if xy[1] != b'.' {
+                        sum.unstaged += 1;
+                    }
+                }
+            }
+        } else if entry.starts_with("u ") {
+            sum.conflicted += 1;
+        } else if entry.starts_with("? ") {
+            sum.untracked += 1;
+        }
+    }
+    Some(sum)
+}
+
+pub fn get_repos_quick_summaries(paths: Vec<String>) -> Vec<(String, RepoQuickSummary)> {
+    let capped: Vec<String> = paths.into_iter().take(24).collect();
+    if capped.is_empty() {
+        return Vec::new();
+    }
+    let workers = 4.min(capped.len());
+    let chunk_size = (capped.len() + workers - 1) / workers;
+    let mut out = Vec::with_capacity(capped.len());
+    std::thread::scope(|s| {
+        let handles: Vec<_> = capped
+            .chunks(chunk_size)
+            .map(|chunk| {
+                s.spawn(move || {
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for p in chunk {
+                        if let Some(sum) = get_repo_quick_summary(p) {
+                            local.push((p.clone(), sum));
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        for h in handles {
+            if let Ok(mut local) = h.join() {
+                out.append(&mut local);
+            }
+        }
+    });
+    out
 }
 
 pub fn get_status(root: &str) -> Option<RepoStatus> {
@@ -1347,5 +1476,49 @@ mod tests {
         assert_eq!(got.trim(), body);
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn repo_quick_summary_pending_and_attention_flags() {
+        let clean = RepoQuickSummary {
+            branch: "main".into(),
+            ..Default::default()
+        };
+        assert_eq!(clean.pending_count(true), 0);
+        assert_eq!(clean.pending_count(false), 0);
+        assert!(!clean.needs_attention(true));
+
+        let untracked_only = RepoQuickSummary {
+            branch: "main".into(),
+            untracked: 3,
+            ..Default::default()
+        };
+        assert_eq!(untracked_only.pending_count(true), 3);
+        assert_eq!(untracked_only.pending_count(false), 0);
+        assert!(untracked_only.needs_attention(true));
+        assert!(!untracked_only.needs_attention(false));
+
+        let ahead_only = RepoQuickSummary {
+            branch: "feat".into(),
+            ahead: 2,
+            ..Default::default()
+        };
+        assert_eq!(ahead_only.pending_count(true), 0);
+        assert!(ahead_only.needs_attention(true));
+        assert!(ahead_only.needs_attention(false));
+
+        let dirty = RepoQuickSummary {
+            branch: "dev".into(),
+            staged: 1,
+            unstaged: 4,
+            untracked: 2,
+            conflicted: 1,
+            behind: 1,
+            ahead: 0,
+        };
+        assert_eq!(dirty.pending_count(true), 8);
+        assert_eq!(dirty.pending_count(false), 6);
+        assert!(dirty.needs_attention(true));
+        assert!(dirty.needs_attention(false));
     }
 }
