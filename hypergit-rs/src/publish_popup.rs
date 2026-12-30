@@ -86,7 +86,7 @@ impl PublishRepoView {
             s
         });
         let commit_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("Initial commit");
+            let mut s = InputState::new(window, cx).placeholder(palette.tr("Initial commit"));
             s.set_value("Initial commit", window, cx);
             s
         });
@@ -208,7 +208,7 @@ impl PublishRepoView {
         let url = self.remote_input.read(cx).value().to_string();
         if !git::is_valid_remote_url(&url) {
             self.status_err = Some((
-                "Paste a valid Git remote URL (https://…, git@…, ssh://…) or local bare repo path.".into(),
+                self.palette.tr("Paste a valid Git remote URL (https://…, git@…, ssh://…) or local bare repo path.").into(),
                 false,
             ));
             cx.notify();
@@ -291,7 +291,7 @@ impl PublishRepoView {
                     .flex()
                     .items_center()
                     .gap(px(7.0))
-                    .child(div().text_size(px(11.6)).text_color(p.text).child(label))
+                    .child(div().text_size(px(11.6)).text_color(p.text).child(p.tr(label)))
                     .when_some(badge, |el, b| {
                         el.child(
                             div()
@@ -302,7 +302,7 @@ impl PublishRepoView {
                                 .text_color(p.ok)
                                 .text_size(px(9.2))
                                 .font_weight(FontWeight::MEDIUM)
-                                .child(b),
+                                .child(p.tr(b)),
                         )
                     }),
             )
@@ -556,7 +556,7 @@ impl Render for PublishRepoView {
                                                         .text_size(px(13.6))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(p.text)
-                                                        .child("Publish to GitHub"),
+                                                        .child(p.tr("Publish to GitHub")),
                                                 )
                                                 .child(
                                                     div()
@@ -567,7 +567,7 @@ impl Render for PublishRepoView {
                                                         .text_color(if has_origin { p.ok } else if has_git { p.warn } else { p.accent })
                                                         .text_size(px(9.5))
                                                         .font_weight(FontWeight::BOLD)
-                                                        .child(if has_origin { "HAS ORIGIN" } else if has_git { "EXISTING GIT" } else { "NEW REPO" }),
+                                                        .child(if has_origin { p.tr("HAS ORIGIN") } else if has_git { p.tr("EXISTING GIT") } else { p.tr("NEW REPO") }),
                                                 ),
                                         )
                                         .child(
@@ -633,14 +633,14 @@ impl Render for PublishRepoView {
                                                         .text_size(px(12.0))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(p.text)
-                                                        .child("Create an empty remote repository"),
+                                                        .child(p.tr("Create an empty remote repository")),
                                                 ),
                                         )
                                         .child(
                                             div()
                                                 .text_size(px(10.8))
                                                 .text_color(p.text_dim)
-                                                .child("Leave README, .gitignore, and License unchecked on GitHub so HyperGit can push cleanly with zero merge conflicts."),
+                                                .child(p.tr("Leave README, .gitignore, and License unchecked on GitHub so HyperGit can push cleanly with zero merge conflicts.")),
                                         )
                                         .child(
                                             div()
@@ -666,7 +666,7 @@ impl Render for PublishRepoView {
                                                         .on_click(move |_, _, _| {
                                                             platform::open_url(&gh_url);
                                                         })
-                                                        .child("Open GitHub New Repo")
+                                                        .child(p.tr("Open GitHub New Repo"))
                                                         .child(vec_icon(IconName::ExternalLink, 11.5, p.accent_fg)),
                                                 )
                                                 .child(self.host_chip("pub-open-gl", "GitLab", "https://gitlab.com/projects/new".into()))
@@ -700,7 +700,7 @@ impl Render for PublishRepoView {
                                                                 .text_size(px(12.0))
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(p.text)
-                                                                .child("Paste the repository URL"),
+                                                                .child(p.tr("Paste the repository URL")),
                                                         ),
                                                 )
                                                 .when(!url_trimmed.is_empty(), |el| {
@@ -713,7 +713,7 @@ impl Render for PublishRepoView {
                                                             .text_color(if url_valid { p.ok } else { p.danger })
                                                             .text_size(px(9.6))
                                                             .font_weight(FontWeight::SEMIBOLD)
-                                                            .child(if url_valid { "Valid URL" } else { "Check URL" }),
+                                                            .child(if url_valid { p.tr("Valid URL") } else { p.tr("Check URL") }),
                                                     )
                                                 }),
                                         )
@@ -744,7 +744,7 @@ impl Render for PublishRepoView {
                                                         .flex()
                                                         .flex_col()
                                                         .gap(px(3.5))
-                                                        .child(div().text_size(px(9.8)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("BRANCH"))
+                                                        .child(div().text_size(px(9.8)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child(p.tr("BRANCH")))
                                                         .child(
                                                             div()
                                                                 .rounded(px(9.0))
@@ -761,7 +761,7 @@ impl Render for PublishRepoView {
                                                         .flex()
                                                         .flex_col()
                                                         .gap(px(3.5))
-                                                        .child(div().text_size(px(9.8)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child("INITIAL COMMIT MESSAGE"))
+                                                        .child(div().text_size(px(9.8)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child(p.tr("INITIAL COMMIT MESSAGE")))
                                                         .child(
                                                             div()
                                                                 .rounded(px(9.0))
@@ -800,7 +800,7 @@ impl Render for PublishRepoView {
                                                                 .text_size(px(12.0))
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(p.text)
-                                                                .child("Repo essentials & safety check"),
+                                                                .child(p.tr("Repo essentials & safety check")),
                                                         ),
                                                 )
                                                 .child(
@@ -808,9 +808,9 @@ impl Render for PublishRepoView {
                                                         .text_size(px(9.8))
                                                         .text_color(p.text_muted)
                                                         .child(if scanning {
-                                                            "Scanning…".to_string()
+                                                            p.tr("Scanning…").to_string()
                                                         } else {
-                                                            format!("Detected: {} · {} files", detected.label(), self.preflight.file_count)
+                                                            p.tr_format("Detected: {} · {} files", &[detected.label(), &self.preflight.file_count.to_string()])
                                                         }),
                                                 ),
                                         )
@@ -822,9 +822,9 @@ impl Render for PublishRepoView {
                                                 .children(GitignoreTemplate::ALL.into_iter().map(|tpl| {
                                                     let active = cur_tpl == tpl;
                                                     let lbl = if tpl == GitignoreTemplate::Auto {
-                                                        format!("Auto ({})", detected.label())
+                                                        p.tr_format("Auto ({})", &[detected.label()])
                                                     } else {
-                                                        tpl.label().to_string()
+                                                        p.tr(tpl.label()).to_string()
                                                     };
                                                     let hov = p.surface_hover;
                                                     let hov_bdr = p.border_strong;
@@ -888,7 +888,7 @@ impl Render for PublishRepoView {
                                                                     .text_size(px(10.8))
                                                                     .font_weight(FontWeight::BOLD)
                                                                     .text_color(p.text)
-                                                                    .child("Pre-flight safety heads-up"),
+                                                                    .child(p.tr("Pre-flight safety heads-up")),
                                                             ),
                                                     )
                                                     .children(warnings.into_iter().map(|w| {
@@ -901,7 +901,7 @@ impl Render for PublishRepoView {
                                                         div()
                                                             .text_size(px(9.6))
                                                             .text_color(p.text_muted)
-                                                            .child("Tip: Starter .gitignore automatically excludes .env, *.pem, and *.key files."),
+                                                            .child(p.tr("Tip: Starter .gitignore automatically excludes .env, *.pem, and *.key files.")),
                                                     ),
                                             )
                                         }),
@@ -923,14 +923,14 @@ impl Render for PublishRepoView {
                                                     .text_size(px(10.8))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(p.danger)
-                                                    .child(msg),
+                                                    .child(if crate::i18n::is_korean(&p.language) { format!("{}: {}", p.tr("Publish failed"), msg) } else { msg }),
                                             )
                                             .when(auth_err, |col| {
                                                 col.child(
                                                     div()
                                                         .text_size(px(10.0))
                                                         .text_color(p.text_dim)
-                                                        .child("Sign in via HyperGit's Accounts tab (browser OAuth) and try again."),
+                                                        .child(p.tr("Sign in via HyperGit's Accounts tab (browser OAuth) and try again.")),
                                                 )
                                             }),
                                     )
@@ -954,9 +954,9 @@ impl Render for PublishRepoView {
                                 .text_size(px(10.4))
                                 .text_color(p.text_muted)
                                 .child(if busy {
-                                    "Initializing, committing & pushing…".to_string()
+                                    p.tr("Initializing, committing & pushing…").to_string()
                                 } else {
-                                    "Non-destructive: existing files are never overwritten.".to_string()
+                                    p.tr("Non-destructive: existing files are never overwritten.").to_string()
                                 }),
                         )
                         .child(
@@ -981,7 +981,7 @@ impl Render for PublishRepoView {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.begin_close(cx);
                                         }))
-                                        .child("Cancel"),
+                                        .child(p.tr("Cancel")),
                                 )
                                 .child(
                                     div()
@@ -1006,7 +1006,7 @@ impl Render for PublishRepoView {
                                                 }))
                                         })
                                         .child(vec_icon(IconName::CloudUpload, 13.0, p.accent_fg))
-                                        .child(if busy { "Publishing…" } else { "Link & Push" }),
+                                        .child(if busy { p.tr("Publishing…") } else { p.tr("Link & Push") }),
                                 ),
                         ),
                 ),

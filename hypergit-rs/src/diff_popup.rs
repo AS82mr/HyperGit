@@ -363,7 +363,7 @@ impl Render for HoldDiffView {
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(p.text_dim)
-                                    .child("Loading diff preview…"),
+                                    .child(p.tr("Loading diff preview…")),
                             )
                         })
                         .when(!self.loading && self.lines.is_empty(), |el| {
@@ -371,7 +371,7 @@ impl Render for HoldDiffView {
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(p.text_muted)
-                                    .child("No diff content."),
+                                    .child(p.tr("No diff content.")),
                             )
                         })
                         .when(!self.loading && !self.lines.is_empty(), |el| {
@@ -458,9 +458,9 @@ impl Render for HoldDiffView {
                         .text_size(px(10.4))
                         .text_color(p.text_muted)
                         .child(if self.loading {
-                            "Preparing diff…".to_string()
+                            p.tr("Preparing diff…").to_string()
                         } else {
-                            format!("{} lines", self.lines.len())
+                            p.tr_format("{} lines", &[&self.lines.len().to_string()])
                         })
                         .child(
                             div()
@@ -468,7 +468,7 @@ impl Render for HoldDiffView {
                                 .items_center()
                                 .gap(px(6.0))
                                 .text_color(p.text_dim)
-                                .child("Scroll wheel to inspect · Release mouse to close"),
+                                .child(p.tr("Scroll wheel to inspect · Release mouse to close")),
                         ),
                 ),
         )
