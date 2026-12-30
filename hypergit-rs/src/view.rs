@@ -5659,8 +5659,35 @@ impl HyperGitView {
                                     }
                                     cx.notify();
                                 }))
-                                .child(vec_icon(IconName::GitBranch, 12.0, if cur { p.accent } else { p.text_muted }))
-                                .child(div().text_size(p.fs(12.0)).text_color(if cur { p.accent } else { p.text }).child(b.name.clone()))
+                                .child(vec_icon(
+                                    if b.remote_only { IconName::Cloud } else { IconName::GitBranch },
+                                    12.0,
+                                    if cur { p.accent } else { p.text_muted },
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(p.fs(12.0))
+                                        .text_color(if cur { p.accent } else { p.text })
+                                        .child(b.name.clone()),
+                                )
+                                .when(b.remote_only, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(5.0))
+                                            .bg(p.input_bg)
+                                            .border_1()
+                                            .border_color(p.border)
+                                            .text_size(px(8.8))
+                                            .text_color(p.text_muted)
+                                            .child("origin"),
+                                    )
+                                })
                         })),
                 )
             })

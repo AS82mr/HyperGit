@@ -89,6 +89,7 @@ pub struct BranchInfo {
     pub current: bool,
     #[allow(dead_code)]
     pub upstream: String,
+    pub remote_only: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -690,10 +691,16 @@ pub fn push_to_backup_branch(root: &str, branch: &str) -> OpResult {
     } else {
         format!("{br}-local")
     };
-    let refspec = format!("HEAD:refs/heads/{target}");
+    let co = to_op(
+        run_git(&["checkout", "-B", &target], Some(root)),
+        &format!("Created local branch {target}"),
+    );
+    if !co.ok {
+        return co;
+    }
     to_op(
-        run_git(&["push", "-u", "origin", &refspec], Some(root)),
-        &format!("Pushed local commits safely to origin/{target}."),
+        run_git(&["push", "-u", "origin", &target], Some(root)),
+        &format!("Switched to {target} & pushed to origin/{target}."),
     )
 }
 
@@ -759,16 +766,40 @@ pub fn list_branches(root: &str) -> Vec<BranchInfo> {
     if !out.status.success() {
         return Vec::new();
     }
-    String::from_utf8_lossy(&out.stdout)
+    let mut branches: Vec<BranchInfo> = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|ln| {
             let mut it = ln.split('|');
             let name = it.next()?.to_string();
             let head = it.next()?.trim() == "*";
             let upstream = it.next().unwrap_or("").to_string();
-            Some(BranchInfo { name, current: head, upstream })
+            Some(BranchInfo { name, current: head, upstream, remote_only: false })
         })
-        .collect()
+        .collect();
+    if let Ok(rem_out) = run_git(
+        &["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/remotes/origin"],
+        Some(root),
+    ) {
+        if rem_out.status.success() {
+            for ln in String::from_utf8_lossy(&rem_out.stdout).lines() {
+                let raw = ln.trim();
+                let Some(short) = raw.strip_prefix("origin/") else { continue };
+                if short.is_empty() || short == "HEAD" || short.ends_with("/HEAD") {
+                    continue;
+                }
+                if branches.iter().any(|b| b.name == short) {
+                    continue;
+                }
+                branches.push(BranchInfo {
+                    name: short.to_string(),
+                    current: false,
+                    upstream: format!("origin/{short}"),
+                    remote_only: true,
+                });
+            }
+        }
+    }
+    branches
 }
 
 pub fn checkout_branch(root: &str, branch: &str, create: bool) -> OpResult {
@@ -779,7 +810,21 @@ pub fn checkout_branch(root: &str, branch: &str, create: bool) -> OpResult {
     let res = if create {
         run_git(&["checkout", "-b", b], Some(root))
     } else {
-        run_git(&["checkout", b], Some(root))
+        let local_exists = run_git(&["rev-parse", "--verify", &format!("refs/heads/{b}")], Some(root))
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        let remote_exists = if !local_exists {
+            run_git(&["rev-parse", "--verify", &format!("refs/remotes/origin/{b}")], Some(root))
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if remote_exists {
+            run_git(&["checkout", "--track", &format!("origin/{b}")], Some(root))
+        } else {
+            run_git(&["checkout", b], Some(root))
+        }
     };
     to_op(res, &format!("Switched to {b}"))
 }
@@ -1735,10 +1780,22 @@ mod tests {
         assert_eq!(classify_git_error(&prb.message), GitErrorHint::UnrelatedHistories, "msg={}", prb.message);
         assert!(!b.join(".git").join("rebase-merge").exists());
 
-        // 3. Safe backup push to origin/main-local succeeds
+        // 3. Safe backup push switches to local main-local & pushes origin/main-local cleanly
         let bak = push_to_backup_branch(b_s, "main");
         assert!(bak.ok, "backup push failed: {}", bak.message);
         assert!(run_git(&["rev-parse", "--verify", "refs/heads/main-local"], Some(bare_s)).unwrap().status.success());
+        assert!(run_git(&["rev-parse", "--verify", "refs/heads/main-local"], Some(b_s)).unwrap().status.success());
+        let brs = list_branches(b_s);
+        assert!(brs.iter().any(|br| br.name == "main-local" && br.current && !br.remote_only), "branches={brs:?}");
+
+        // Switch back to main and ensure remote-only branch surfaces in list_branches
+        assert!(run_git(&["checkout", "main"], Some(b_s)).unwrap().status.success());
+        assert!(run_git(&["branch", "-D", "main-local"], Some(b_s)).unwrap().status.success());
+        let brs2 = list_branches(b_s);
+        assert!(brs2.iter().any(|br| br.name == "main-local" && br.remote_only), "remote-only missing: {brs2:?}");
+        let co_rem = checkout_branch(b_s, "main-local", false);
+        assert!(co_rem.ok, "remote checkout failed: {}", co_rem.message);
+        assert!(run_git(&["checkout", "main"], Some(b_s)).unwrap().status.success());
 
         // 4. Force-with-lease overwrite succeeds cleanly
         let ov = force_push_overwrite(b_s, "main");
