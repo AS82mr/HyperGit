@@ -320,6 +320,7 @@ pub mod platform {
         SetRegion { hwnd: isize, left: i32, top: i32, right: i32, bottom: i32, radius: i32 },
         SetEmptyRegion { hwnd: isize },
         ClearRegion { hwnd: isize, activate: bool },
+        SetPopupInteractive { hwnd: isize, interactive: bool },
     }
 
     fn worker() -> &'static Sender<WinCmd> {
@@ -397,6 +398,37 @@ pub mod platform {
                         let h = HWND(hwnd as *mut _);
                         let _ = SetWindowRgn(h, Option::<HRGN>::None, true);
                         if activate {
+                            let _ = SetForegroundWindow(h);
+                        }
+                    }
+                }
+            }
+            WinCmd::SetPopupInteractive { hwnd, interactive } => {
+                if hwnd != 0 {
+                    unsafe {
+                        let h = HWND(hwnd as *mut _);
+                        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+                        let new_ex = if interactive {
+                            ex & !WS_EX_NOACTIVATE.0
+                        } else {
+                            ex | WS_EX_NOACTIVATE.0
+                        };
+                        if new_ex != ex {
+                            SetWindowLongPtrW(h, GWL_EXSTYLE, new_ex as isize);
+                            let _ = SetWindowPos(
+                                h,
+                                Some(HWND_TOPMOST),
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE
+                                    | SWP_NOSIZE
+                                    | SWP_FRAMECHANGED
+                                    | if interactive { Default::default() } else { SWP_NOACTIVATE },
+                            );
+                        }
+                        if interactive {
                             let _ = SetForegroundWindow(h);
                         }
                     }
@@ -572,35 +604,12 @@ pub mod platform {
     }
 
     /// Toggle a popup window between non-activating hold-preview mode and interactive pinned mode
-    /// so clicking, selecting/copying text, and pressing Esc / Ctrl+C work natively.
+    /// on the background Win32 worker thread so it never re-enters GPUI's `WndProc` synchronously.
     pub fn set_popup_interactive(hwnd_raw: isize, interactive: bool) {
         if hwnd_raw == 0 {
             return;
         }
-        unsafe {
-            let h = HWND(hwnd_raw as *mut _);
-            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
-            let new_ex = if interactive {
-                ex & !WS_EX_NOACTIVATE.0
-            } else {
-                ex | WS_EX_NOACTIVATE.0
-            };
-            if new_ex != ex {
-                SetWindowLongPtrW(h, GWL_EXSTYLE, new_ex as isize);
-                let _ = SetWindowPos(
-                    h,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | if interactive { Default::default() } else { SWP_NOACTIVATE },
-                );
-            }
-            if interactive {
-                let _ = SetForegroundWindow(h);
-            }
-        }
+        let _ = worker().send(WinCmd::SetPopupInteractive { hwnd: hwnd_raw, interactive });
     }
 
     /// Configure a centered borderless topmost interactive modal (e.g. Publish / Link Repo wizard).
@@ -852,24 +861,29 @@ pub mod platform {
         Command::new("explorer.exe").arg(dir).spawn().is_ok()
     }
 
+    /// Launch an HTTP(S) URL in the default browser off the GPUI UI thread so `ShellExecuteW`'s
+    /// internal COM/message pump can never re-enter GPUI's `WndProc` while an entity is borrowed.
     pub fn open_url(url: &str) -> bool {
         let u = url.trim();
         if !(u.starts_with("https://") || u.starts_with("http://")) {
             return false;
         }
-        let verb: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
-        let target: Vec<u16> = OsStr::new(u).encode_wide().chain(Some(0)).collect();
-        unsafe {
-            let h = ShellExecuteW(
-                None,
-                PCWSTR(verb.as_ptr()),
-                PCWSTR(target.as_ptr()),
-                None,
-                None,
-                SW_SHOWNORMAL,
-            );
-            (h.0 as isize) > 32
-        }
+        let owned = u.to_string();
+        thread::spawn(move || {
+            let verb: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+            let target: Vec<u16> = OsStr::new(&owned).encode_wide().chain(Some(0)).collect();
+            unsafe {
+                let _ = ShellExecuteW(
+                    None,
+                    PCWSTR(verb.as_ptr()),
+                    PCWSTR(target.as_ptr()),
+                    None,
+                    None,
+                    SW_SHOWNORMAL,
+                );
+            }
+        });
+        true
     }
 
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
