@@ -330,11 +330,22 @@ pub mod platform {
             let (tx, rx) = channel::<WinCmd>();
             thread::spawn(move || {
                 while let Ok(first) = rx.recv() {
-                    // Coalesce burst Move commands so rapid 1000 Hz mouse drags stay ultra-crisp!
+                    // Coalesce burst Move & ResizeAndDock commands so rapid drags stay ultra-crisp!
                     let mut cmd = first;
                     if matches!(cmd, WinCmd::Move { .. }) {
                         while let Ok(next) = rx.try_recv() {
                             if matches!(next, WinCmd::Move { .. }) {
+                                cmd = next;
+                            } else {
+                                exec_win_cmd(cmd);
+                                cmd = next;
+                                break;
+                            }
+                        }
+                    }
+                    if matches!(cmd, WinCmd::ResizeAndDock { .. }) {
+                        while let Ok(next) = rx.try_recv() {
+                            if matches!(next, WinCmd::ResizeAndDock { .. }) {
                                 cmd = next;
                             } else {
                                 exec_win_cmd(cmd);

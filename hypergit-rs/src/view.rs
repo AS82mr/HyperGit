@@ -369,6 +369,9 @@ pub struct HyperGitView {
     font_picker_open: bool,
     installed_fonts: Vec<String>,
     quick_fonts: Vec<String>,
+    last_capsule_rect: (f32, f32, f32, f32),
+    drag_slider_track: Option<(f32, f32)>,
+    pending_hwnd_shrink: bool,
     focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -454,6 +457,8 @@ impl HyperGitView {
         if cfg.sync_dcislands_hub {
             hub_client.register(env!("CARGO_PKG_VERSION"), "#00B7C3");
         }
+        let init_panel_w = cfg.panel_width_px.clamp(360.0, 660.0);
+        let init_panel_h = cfg.panel_height_px.clamp(520.0, 1080.0);
         let mut this = Self {
             hwnd,
             expanded: open_now,
@@ -543,6 +548,9 @@ impl HyperGitView {
             font_picker_open: false,
             installed_fonts,
             quick_fonts,
+            last_capsule_rect: (12.0, 16.0, init_panel_w, init_panel_h),
+            drag_slider_track: None,
+            pending_hwnd_shrink: false,
             focus_handle: cx.focus_handle(),
             _subs: subs,
         };
@@ -553,6 +561,7 @@ impl HyperGitView {
             let mot_i = motion_to_idx(&this.cfg.motion_preset);
             let dock_i = dock_to_idx(this.cfg.dock());
             this.rig.snap_settings(surf_i, mode_i, mot_i, dock_i, this.cfg.glass_opacity, this.cfg.glass_sheen);
+            this.rig.snap_panel_size(this.cfg.panel_width_px, this.cfg.panel_height_px);
         }
         if !this.repo_root.is_empty() {
             this.trigger_status_refresh(cx);
@@ -694,11 +703,72 @@ impl HyperGitView {
         cx.notify();
     }
 
+    pub fn last_capsule_rect(&self) -> (f32, f32, f32, f32) {
+        self.last_capsule_rect
+    }
+
+    fn anchor_slider_track(&mut self, window: &Window) {
+        let (wl, _, _, _) = platform::window_rect(self.hwnd);
+        let sc = window.scale_factor().max(0.5);
+        let (cl, _, cw, _) = self.last_capsule_rect;
+        let track_l = (wl as f32 / sc) + cl + 34.0;
+        let track_w = (cw - 68.0).max(160.0);
+        self.drag_slider_track = Some((track_l, track_w));
+    }
+
+    fn ensure_hwnd_room(&mut self, want_panel_w: f32, want_panel_h: f32, window: &Window) {
+        let sc = window.scale_factor().max(0.5);
+        self.scale = sc;
+        let need_win_w = want_panel_w.clamp(360.0, 660.0) + 38.0;
+        let need_win_h = want_panel_h.clamp(520.0, 1080.0) + 32.0;
+        let vp = window.viewport_size();
+        let cur_win_w = f32::from(vp.width);
+        let cur_win_h = f32::from(vp.height);
+        if need_win_w > cur_win_w + 1.0 || need_win_h > cur_win_h + 1.0 {
+            let win_w_l = need_win_w.max(cur_win_w);
+            let win_h_l = need_win_h.max(cur_win_h);
+            let wa = if self.cfg.dock() == DockMode::Float && self.cfg.float_x > -90000 && self.cfg.float_y > -90000 {
+                platform::work_area_for_point(self.cfg.float_x, self.cfg.float_y)
+            } else if self.cfg.dock() != DockMode::Float && self.cfg.dock_mon_x > -90000 && self.cfg.dock_mon_y > -90000 {
+                platform::work_area_for_point(self.cfg.dock_mon_x, self.cfg.dock_mon_y)
+            } else {
+                platform::primary_work_area()
+            };
+            let phys_w = (win_w_l * sc).round() as i32;
+            let phys_h = (win_h_l * sc).round() as i32;
+            let (_, _, ocx, ocy) = platform::compute_dock_layout(
+                self.cfg.dock(),
+                self.cfg.dock_pos_frac,
+                self.cfg.float_x,
+                self.cfg.float_y,
+                wa,
+                phys_w,
+                phys_h,
+                sc,
+            );
+            self.orb_cx = ocx;
+            self.orb_cy = ocy;
+            platform::resize_panel_async(
+                self.hwnd,
+                self.cfg.dock(),
+                self.cfg.dock_pos_frac,
+                self.cfg.dock_mon_x,
+                self.cfg.dock_mon_y,
+                self.cfg.float_x,
+                self.cfg.float_y,
+                win_w_l,
+                win_h_l,
+                sc,
+            );
+            self.pending_hwnd_shrink = true;
+        }
+    }
+
     pub fn update_slider_from_cursor(
         &mut self,
         cx_px: i32,
         win_l: i32,
-        win_r: i32,
+        _win_r: i32,
         scale: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -707,16 +777,10 @@ impl HyperGitView {
             return;
         };
         let sc = scale.max(0.5);
-        // Expanded panel right edge is 12px inside win_r (dock=Right), left edge is 12px inside win_l (dock=Left), centered otherwise
-        let panel_w = self.cfg.panel_width_px.clamp(360.0, 660.0);
-        let panel_l = match self.cfg.dock() {
-            DockMode::Right => (win_r as f32 / sc) - 12.0 - panel_w,
-            DockMode::Left => (win_l as f32 / sc) + 12.0,
-            _ => ((win_l + win_r) as f32 * 0.5 / sc) - panel_w * 0.5,
-        };
-        // Track spans inside 12px pane pad + 11px card pad + 10px slider pad = 33px each side
-        let track_l = panel_l + 33.0;
-        let track_w = (panel_w - 66.0).max(120.0);
+        let (track_l, track_w) = self.drag_slider_track.unwrap_or_else(|| {
+            let (cl, _, cw, _) = self.last_capsule_rect;
+            ((win_l as f32 / sc) + cl + 34.0, (cw - 68.0).max(160.0))
+        });
         let cur_l = cx_px as f32 / sc;
         let frac = ((cur_l - track_l) / track_w).clamp(0.0, 1.0);
         match sl {
@@ -746,12 +810,16 @@ impl HyperGitView {
             }
             ActiveSlider::PanelWidth => {
                 let v = ((360.0 + frac * (660.0 - 360.0)) / 4.0).round() * 4.0;
-                self.cfg.panel_width_px = v.clamp(360.0, 660.0);
+                let v = v.clamp(360.0, 660.0);
+                self.cfg.panel_width_px = v;
+                self.rig.set_panel_size(v, self.cfg.panel_height_px, self.motion_preset());
                 cx.notify();
             }
             ActiveSlider::PanelHeight => {
                 let v = ((520.0 + frac * (1080.0 - 520.0)) / 10.0).round() * 10.0;
-                self.cfg.panel_height_px = v.clamp(520.0, 1080.0);
+                let v = v.clamp(520.0, 1080.0);
+                self.cfg.panel_height_px = v;
+                self.rig.set_panel_size(self.cfg.panel_width_px, v, self.motion_preset());
                 cx.notify();
             }
             ActiveSlider::ColorHue => {
@@ -777,6 +845,7 @@ impl HyperGitView {
 
     pub fn finish_slider(&mut self, cx: &mut Context<Self>) {
         if let Some(sl) = self.active_slider.take() {
+            self.drag_slider_track = None;
             if matches!(
                 sl,
                 ActiveSlider::Opacity
@@ -788,15 +857,35 @@ impl HyperGitView {
                 config::save(&self.cfg);
             }
             if matches!(sl, ActiveSlider::PanelWidth | ActiveSlider::PanelHeight) {
-                self.apply_panel_dimensions_async();
+                self.pending_hwnd_shrink = true;
             }
             cx.notify();
         }
     }
 
     fn apply_panel_dimensions_async(&mut self) {
+        let sc = self.scale.max(0.5);
         let win_w_l = self.cfg.panel_width_px.clamp(360.0, 660.0) + 38.0;
         let win_h_l = self.cfg.panel_height_px.clamp(520.0, 1080.0) + 32.0;
+        let wa = if self.cfg.dock() == DockMode::Float && self.cfg.float_x > -90000 && self.cfg.float_y > -90000 {
+            platform::work_area_for_point(self.cfg.float_x, self.cfg.float_y)
+        } else if self.cfg.dock() != DockMode::Float && self.cfg.dock_mon_x > -90000 && self.cfg.dock_mon_y > -90000 {
+            platform::work_area_for_point(self.cfg.dock_mon_x, self.cfg.dock_mon_y)
+        } else {
+            platform::primary_work_area()
+        };
+        let (_, _, ocx, ocy) = platform::compute_dock_layout(
+            self.cfg.dock(),
+            self.cfg.dock_pos_frac,
+            self.cfg.float_x,
+            self.cfg.float_y,
+            wa,
+            (win_w_l * sc).round() as i32,
+            (win_h_l * sc).round() as i32,
+            sc,
+        );
+        self.orb_cx = ocx;
+        self.orb_cy = ocy;
         platform::resize_panel_async(
             self.hwnd,
             self.cfg.dock(),
@@ -807,7 +896,7 @@ impl HyperGitView {
             self.cfg.float_y,
             win_w_l,
             win_h_l,
-            self.scale,
+            sc,
         );
     }
 
@@ -3502,6 +3591,7 @@ impl HyperGitView {
 
     fn render_settings_tab(
         &mut self,
+        live_panel_w: f32,
         surf_x: f32,
         mode_x: f32,
         mot_x: f32,
@@ -3529,8 +3619,8 @@ impl HyperGitView {
         let t_up = self.rig.sample_toggle("set-up", self.cfg.default_push_set_upstream, preset, now);
 
         let p = self.palette.clone();
-        // Exact inner track width inside 414px panel -> 12px pane pad -> 11px card pad -> 1px border = 366px
-        let seg_w = (self.cfg.panel_width_px.clamp(360.0, 660.0) - 48.0).max(280.0);
+        // Match the ACTUAL live rendered capsule width -> 12px pane pad -> 11px card pad -> 1px border
+        let seg_w = (live_panel_w - 48.0).max(240.0);
         let is_liq = p.is_liquid;
         let surf_vel = self.rig.surface_idx.remaining_delta(now).min(1.0);
         let mode_vel = self.rig.mode_idx.remaining_delta(now).min(1.0);
@@ -3871,6 +3961,7 @@ impl HyperGitView {
                                                         .cursor_pointer()
                                                         .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                                                             this.active_slider = Some(ActiveSlider::Opacity);
+                                                            this.anchor_slider_track(window);
                                                             let (cx_px, _) = platform::cursor_pos();
                                                             let (l, _, r, _) = platform::window_rect(this.hwnd);
                                                             this.update_slider_from_cursor(cx_px, l, r, this.scale, window, cx);
@@ -3906,6 +3997,7 @@ impl HyperGitView {
                                                         .cursor_pointer()
                                                         .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                                                             this.active_slider = Some(ActiveSlider::Sheen);
+                                                            this.anchor_slider_track(window);
                                                             let (cx_px, _) = platform::cursor_pos();
                                                             let (l, _, r, _) = platform::window_rect(this.hwnd);
                                                             this.update_slider_from_cursor(cx_px, l, r, this.scale, window, cx);
@@ -4347,7 +4439,7 @@ impl HyperGitView {
                         let pw_frac = ((pw_val - 360.0) / (660.0 - 360.0)).clamp(0.0, 1.0);
                         let ph_val = self.cfg.panel_height_px.clamp(520.0, 1080.0);
                         let ph_frac = ((ph_val - 520.0) / (1080.0 - 520.0)).clamp(0.0, 1.0);
-                        let sl_track_w = seg_w - 20.0;
+                        let sl_track_w = (seg_w - 20.0).max(160.0);
                         let active_font_label = if self.cfg.sync_rustyfiles_font && !p.rf_font.is_empty() {
                             format!("RustyFiles · {}", p.rf_font)
                         } else if !self.cfg.custom_font.trim().is_empty() {
@@ -4396,7 +4488,9 @@ impl HyperGitView {
                                         this.cfg.panel_height_px = 778.0;
                                         this.cfg.custom_font.clear();
                                         config::save(&this.cfg);
-                                        this.apply_panel_dimensions_async();
+                                        this.ensure_hwnd_room(414.0, 778.0, window);
+                                        this.rig.set_panel_size(414.0, 778.0, this.motion_preset());
+                                        this.pending_hwnd_shrink = true;
                                         this.reload_theme_now(Some(window), cx);
                                     }))),
                             )
@@ -4413,21 +4507,28 @@ impl HyperGitView {
                                     )
                                     .child(
                                         div()
-                                            .id("sl-font-scale")
+                                            .w(px(seg_w))
                                             .px(px(10.0))
-                                            .h(px(20.0))
-                                            .flex()
-                                            .items_center()
-                                            .relative()
-                                            .cursor_pointer()
-                                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
-                                                this.active_slider = Some(ActiveSlider::FontScale);
-                                                let (cx_px, _) = platform::cursor_pos();
-                                                let (wl, _, wr, _) = platform::window_rect(this.hwnd);
-                                                this.update_slider_from_cursor(cx_px, wl, wr, this.scale, window, cx);
-                                            }))
-                                            .child(div().w_full().h(px(4.5)).rounded(px(99.0)).bg(p.surface_active).overflow_hidden().child(div().h_full().w(relative(fs_frac)).rounded(px(99.0)).bg(p.accent)))
-                                            .child(render_crystal_thumb(&p, sl_track_w, fs_frac, self.active_slider == Some(ActiveSlider::FontScale))),
+                                            .child(
+                                                div()
+                                                    .id("sl-font-scale")
+                                                    .relative()
+                                                    .w(px(sl_track_w))
+                                                    .h(px(22.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                                        this.active_slider = Some(ActiveSlider::FontScale);
+                                                        this.anchor_slider_track(window);
+                                                        let (cx_px, _) = platform::cursor_pos();
+                                                        let (wl, _, wr, _) = platform::window_rect(this.hwnd);
+                                                        this.update_slider_from_cursor(cx_px, wl, wr, this.scale, window, cx);
+                                                    }))
+                                                    .child(div().w_full().h(px(5.0)).rounded(px(99.0)).bg(rgba(0xFFFFFF22)))
+                                                    .child(div().absolute().left_0().w(px((sl_track_w * fs_frac).max(4.0))).h(px(5.0)).rounded(px(99.0)).bg(p.accent))
+                                                    .child(render_crystal_thumb(&p, sl_track_w, fs_frac, self.active_slider == Some(ActiveSlider::FontScale))),
+                                            ),
                                     )
                                     .child(
                                         div().flex().flex_wrap().gap(px(4.0)).children([(0.90f32, "90%"), (1.00, "100%"), (1.15, "115%"), (1.30, "130%"), (1.50, "150%")].into_iter().map(|(val, lbl)| {
@@ -4452,28 +4553,38 @@ impl HyperGitView {
                                     )
                                     .child(
                                         div()
-                                            .id("sl-panel-w")
+                                            .w(px(seg_w))
                                             .px(px(10.0))
-                                            .h(px(20.0))
-                                            .flex()
-                                            .items_center()
-                                            .relative()
-                                            .cursor_pointer()
-                                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
-                                                this.active_slider = Some(ActiveSlider::PanelWidth);
-                                                let (cx_px, _) = platform::cursor_pos();
-                                                let (wl, _, wr, _) = platform::window_rect(this.hwnd);
-                                                this.update_slider_from_cursor(cx_px, wl, wr, this.scale, window, cx);
-                                            }))
-                                            .child(div().w_full().h(px(4.5)).rounded(px(99.0)).bg(p.surface_active).overflow_hidden().child(div().h_full().w(relative(pw_frac)).rounded(px(99.0)).bg(p.accent)))
-                                            .child(render_crystal_thumb(&p, sl_track_w, pw_frac, self.active_slider == Some(ActiveSlider::PanelWidth))),
+                                            .child(
+                                                div()
+                                                    .id("sl-panel-w")
+                                                    .relative()
+                                                    .w(px(sl_track_w))
+                                                    .h(px(22.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                                        this.active_slider = Some(ActiveSlider::PanelWidth);
+                                                        this.anchor_slider_track(window);
+                                                        this.ensure_hwnd_room(660.0, this.cfg.panel_height_px, window);
+                                                        let (cx_px, _) = platform::cursor_pos();
+                                                        let (wl, _, wr, _) = platform::window_rect(this.hwnd);
+                                                        this.update_slider_from_cursor(cx_px, wl, wr, this.scale, window, cx);
+                                                    }))
+                                                    .child(div().w_full().h(px(5.0)).rounded(px(99.0)).bg(rgba(0xFFFFFF22)))
+                                                    .child(div().absolute().left_0().w(px((sl_track_w * pw_frac).max(4.0))).h(px(5.0)).rounded(px(99.0)).bg(p.accent))
+                                                    .child(render_crystal_thumb(&p, sl_track_w, pw_frac, self.active_slider == Some(ActiveSlider::PanelWidth))),
+                                            ),
                                     )
                                     .child(
                                         div().flex().flex_wrap().gap(px(4.0)).children([(380.0f32, "Compact"), (414.0, "Default"), (490.0, "Wide"), (580.0, "XL")].into_iter().map(|(val, lbl)| {
-                                            self.chip_btn(format!("pw-{lbl}"), None, lbl, (pw_val - val).abs() < 8.0, false, cx.listener(move |this, _, _, cx| {
+                                            self.chip_btn(format!("pw-{lbl}"), None, lbl, (pw_val - val).abs() < 8.0, false, cx.listener(move |this, _, window, cx| {
                                                 this.cfg.panel_width_px = val;
                                                 config::save(&this.cfg);
-                                                this.apply_panel_dimensions_async();
+                                                this.ensure_hwnd_room(val, this.cfg.panel_height_px, window);
+                                                this.rig.set_panel_size(val, this.cfg.panel_height_px, this.motion_preset());
+                                                this.pending_hwnd_shrink = true;
                                                 cx.notify();
                                             }))
                                         })),
@@ -4492,28 +4603,38 @@ impl HyperGitView {
                                     )
                                     .child(
                                         div()
-                                            .id("sl-panel-h")
+                                            .w(px(seg_w))
                                             .px(px(10.0))
-                                            .h(px(20.0))
-                                            .flex()
-                                            .items_center()
-                                            .relative()
-                                            .cursor_pointer()
-                                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
-                                                this.active_slider = Some(ActiveSlider::PanelHeight);
-                                                let (cx_px, _) = platform::cursor_pos();
-                                                let (wl, _, wr, _) = platform::window_rect(this.hwnd);
-                                                this.update_slider_from_cursor(cx_px, wl, wr, this.scale, window, cx);
-                                            }))
-                                            .child(div().w_full().h(px(4.5)).rounded(px(99.0)).bg(p.surface_active).overflow_hidden().child(div().h_full().w(relative(ph_frac)).rounded(px(99.0)).bg(p.accent)))
-                                            .child(render_crystal_thumb(&p, sl_track_w, ph_frac, self.active_slider == Some(ActiveSlider::PanelHeight))),
+                                            .child(
+                                                div()
+                                                    .id("sl-panel-h")
+                                                    .relative()
+                                                    .w(px(sl_track_w))
+                                                    .h(px(22.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                                        this.active_slider = Some(ActiveSlider::PanelHeight);
+                                                        this.anchor_slider_track(window);
+                                                        this.ensure_hwnd_room(this.cfg.panel_width_px, 1080.0, window);
+                                                        let (cx_px, _) = platform::cursor_pos();
+                                                        let (wl, _, wr, _) = platform::window_rect(this.hwnd);
+                                                        this.update_slider_from_cursor(cx_px, wl, wr, this.scale, window, cx);
+                                                    }))
+                                                    .child(div().w_full().h(px(5.0)).rounded(px(99.0)).bg(rgba(0xFFFFFF22)))
+                                                    .child(div().absolute().left_0().w(px((sl_track_w * ph_frac).max(4.0))).h(px(5.0)).rounded(px(99.0)).bg(p.accent))
+                                                    .child(render_crystal_thumb(&p, sl_track_w, ph_frac, self.active_slider == Some(ActiveSlider::PanelHeight))),
+                                            ),
                                     )
                                     .child(
                                         div().flex().flex_wrap().gap(px(4.0)).children([(620.0f32, "Short"), (778.0, "Default"), (920.0, "Tall")].into_iter().map(|(val, lbl)| {
-                                            self.chip_btn(format!("ph-{lbl}"), None, lbl, (ph_val - val).abs() < 12.0, false, cx.listener(move |this, _, _, cx| {
+                                            self.chip_btn(format!("ph-{lbl}"), None, lbl, (ph_val - val).abs() < 12.0, false, cx.listener(move |this, _, window, cx| {
                                                 this.cfg.panel_height_px = val;
                                                 config::save(&this.cfg);
-                                                this.apply_panel_dimensions_async();
+                                                this.ensure_hwnd_room(this.cfg.panel_width_px, val, window);
+                                                this.rig.set_panel_size(this.cfg.panel_width_px, val, this.motion_preset());
+                                                this.pending_hwnd_shrink = true;
                                                 cx.notify();
                                             }))
                                         })),
@@ -4522,6 +4643,8 @@ impl HyperGitView {
                             // Font Family selector (works with OR without RustyFiles!)
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .pt(px(5.0))
                                     .border_t_1()
                                     .border_color(p.border)
@@ -4530,12 +4653,14 @@ impl HyperGitView {
                                     .gap(px(6.0))
                                     .child(
                                         div()
+                                            .w_full()
+                                            .min_w_0()
                                             .flex()
                                             .items_center()
                                             .justify_between()
                                             .gap(px(6.0))
                                             .child(
-                                                div().flex().flex_col().min_w_0().flex_1()
+                                                div().flex().flex_col().min_w_0().flex_1().overflow_hidden()
                                                     .child(div().text_size(p.fs(10.0)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child(p.tr("FONT FAMILY")))
                                                     .child(div().text_size(p.fs(10.8)).font_weight(FontWeight::MEDIUM).text_color(p.text).truncate().child(active_font_label)),
                                             )
@@ -5037,6 +5162,7 @@ impl HyperGitView {
 
     fn render_panel(
         &mut self,
+        live_panel_w: f32,
         w_clamped: f32,
         c_t: f32,
         tab_x: f32,
@@ -5451,7 +5577,7 @@ impl HyperGitView {
                                 Tab::Changes => self.render_changes_tab(commit_focused, cx),
                                 Tab::History => self.render_history_tab(cx),
                                 Tab::Accounts => self.render_accounts_tab(cx),
-                                Tab::Settings => self.render_settings_tab(surf_x, mode_x, mot_x, dock_x, op_val, sh_val, cx),
+                                Tab::Settings => self.render_settings_tab(live_panel_w, surf_x, mode_x, mot_x, dock_x, op_val, sh_val, cx),
                             }),
                     )
             })
@@ -6597,8 +6723,10 @@ impl Render for HyperGitView {
         }
 
         // ---- RESTING / MORPHING ISLAND GEOMETRY FOR ALL 4 DOCK MODES ----
-        let target_w = self.cfg.panel_width_px.clamp(360.0, 660.0).min((win_w - 24.0).max(320.0));
-        let target_h = self.cfg.panel_height_px.clamp(520.0, 1080.0).min((win_h - 32.0).max(360.0));
+        let anim_panel_w = self.rig.panel_w.sample(now).clamp(360.0, 660.0);
+        let anim_panel_h = self.rig.panel_h.sample(now).clamp(520.0, 1080.0);
+        let target_w = anim_panel_w.min((win_w - 24.0).max(320.0));
+        let target_h = anim_panel_h.min((win_h - 32.0).max(360.0));
         let w_clamped = w_raw.clamp(0.0, 1.0);
         let h_clamped = h_raw.clamp(0.0, 1.0);
 
@@ -6660,6 +6788,16 @@ impl Render for HyperGitView {
                 ((cx - cur_w * 0.5).clamp(2.0, (win_w - cur_w - 2.0).max(2.0)), (cy - cur_h * 0.5).clamp(2.0, (win_h - cur_h - 2.0).max(2.0)))
             }
         };
+        self.last_capsule_rect = (cap_left, cap_top, cur_w, cur_h);
+        if self.pending_hwnd_shrink
+            && self.active_slider.is_none()
+            && !self.rig.panel_w.is_moving()
+            && !self.rig.panel_h.is_moving()
+            && !self.dragging
+        {
+            self.pending_hwnd_shrink = false;
+            self.apply_panel_dimensions_async();
+        }
 
         let bloom_gate = ((w_raw - 0.34) / 0.56).clamp(0.0, 1.0);
         let content_alpha = (bloom_gate * c_t).clamp(0.0, 1.0);
@@ -6945,7 +7083,7 @@ impl Render for HyperGitView {
                             .top(px((cur_h - target_h) * 0.5))
                             .w(px(target_w))
                             .h(px(target_h))
-                            .child(self.render_panel(w_clamped, content_alpha, tab_x, tab_vel, tab_fade, pop_t, toast_t, celeb_t, surf_x, mode_x, mot_x, dock_x, op_val, sh_val, commit_focused, cx)),
+                            .child(self.render_panel(target_w, w_clamped, content_alpha, tab_x, tab_vel, tab_fade, pop_t, toast_t, celeb_t, surf_x, mode_x, mot_x, dock_x, op_val, sh_val, commit_focused, cx)),
                     )
                 }),
         );

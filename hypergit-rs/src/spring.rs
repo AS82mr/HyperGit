@@ -215,6 +215,9 @@ pub struct IslandRig {
     /// Liquid Glass magnifier slider thumb springs.
     pub glass_opacity: Motion,
     pub glass_sheen: Motion,
+    /// Smoothly animated live panel dimensions (logical px).
+    pub panel_w: Motion,
+    pub panel_h: Motion,
     /// Per-toggle switch glide springs keyed by toggle id.
     pub toggle_springs: HashMap<String, Motion>,
 }
@@ -248,6 +251,8 @@ impl IslandRig {
             dock_idx: Motion::at(SpringSpec::new(34.0, 0.78), 0.0),
             glass_opacity: Motion::at(SpringSpec::new(40.0, 0.86), 0.78),
             glass_sheen: Motion::at(SpringSpec::new(40.0, 0.86), 0.68),
+            panel_w: Motion::at(SpringSpec::new(28.0, 0.86), 414.0),
+            panel_h: Motion::at(SpringSpec::new(28.0, 0.86), 778.0),
             toggle_springs: HashMap::new(),
         }
     }
@@ -399,6 +404,23 @@ impl IslandRig {
         self.glass_sheen.set_target(v.clamp(0.0, 1.0), now, preset != MotionPreset::Reduced);
     }
 
+    pub fn snap_panel_size(&mut self, w: f32, h: f32) {
+        let now = self.now();
+        self.panel_w.set_target(w.clamp(360.0, 660.0), now, false);
+        self.panel_h.set_target(h.clamp(520.0, 1080.0), now, false);
+    }
+
+    pub fn set_panel_size(&mut self, w: f32, h: f32, preset: MotionPreset) {
+        let now = self.now();
+        let animate = preset != MotionPreset::Reduced;
+        let spec = match preset {
+            MotionPreset::Snappy => SpringSpec::new(36.0, 0.92),
+            _ => SpringSpec::new(28.0, 0.86),
+        };
+        self.panel_w.set_target_with(w.clamp(360.0, 660.0), spec, now, animate);
+        self.panel_h.set_target_with(h.clamp(520.0, 1080.0), spec, now, animate);
+    }
+
     pub fn snap_settings(&mut self, surface: usize, mode: usize, motion: usize, dock: usize, opacity: f32, sheen: f32) {
         let now = self.now();
         self.surface_idx.set_target(surface as f32, now, false);
@@ -445,10 +467,16 @@ impl IslandRig {
             || self.dock_idx.is_moving()
             || self.glass_opacity.is_moving()
             || self.glass_sheen.is_moving()
+            || self.panel_w.is_moving()
+            || self.panel_h.is_moving()
             || self.toggle_springs.values().any(|m| m.is_moving())
     }
 
     pub fn island_moving(&self) -> bool {
-        self.width.is_moving() || self.height.is_moving() || self.content.is_moving()
+        self.width.is_moving()
+            || self.height.is_moving()
+            || self.content.is_moving()
+            || self.panel_w.is_moving()
+            || self.panel_h.is_moving()
     }
 }
