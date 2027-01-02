@@ -44,6 +44,9 @@ enum Tab {
 pub enum ActiveSlider {
     Opacity,
     Sheen,
+    FontScale,
+    PanelWidth,
+    PanelHeight,
     ColorHue,
     ColorSat,
     ColorVal,
@@ -362,6 +365,10 @@ pub struct HyperGitView {
     theme_name_input: Entity<InputState>,
     theme_accent_input: Entity<InputState>,
     theme_bg_input: Entity<InputState>,
+    font_search_input: Entity<InputState>,
+    font_picker_open: bool,
+    installed_fonts: Vec<String>,
+    quick_fonts: Vec<String>,
     focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -401,6 +408,9 @@ impl HyperGitView {
         let theme_name_input = cx.new(|cx| InputState::new(window, cx).placeholder(palette.tr("Theme name (e.g. Ocean Dusk)")));
         let theme_accent_input = cx.new(|cx| InputState::new(window, cx).placeholder("#7C8CFF"));
         let theme_bg_input = cx.new(|cx| InputState::new(window, cx).placeholder("#10141E"));
+        let font_search_input = cx.new(|cx| InputState::new(window, cx).placeholder(palette.tr("Search installed fonts…")));
+        let installed_fonts = theme::list_system_fonts();
+        let quick_fonts = theme::quick_fonts();
 
         let subs = vec![
             cx.subscribe(&commit_input, |this, inp, ev: &InputEvent, cx| {
@@ -424,6 +434,9 @@ impl HyperGitView {
                 cx.notify();
             }),
             cx.subscribe(&repo_search_input, |_this, _, _ev: &InputEvent, cx| {
+                cx.notify();
+            }),
+            cx.subscribe(&font_search_input, |_this, _, _ev: &InputEvent, cx| {
                 cx.notify();
             }),
         ];
@@ -526,6 +539,10 @@ impl HyperGitView {
             theme_name_input,
             theme_accent_input,
             theme_bg_input,
+            font_search_input,
+            font_picker_open: false,
+            installed_fonts,
+            quick_fonts,
             focus_handle: cx.focus_handle(),
             _subs: subs,
         };
@@ -691,7 +708,7 @@ impl HyperGitView {
         };
         let sc = scale.max(0.5);
         // Expanded panel right edge is 12px inside win_r (dock=Right), left edge is 12px inside win_l (dock=Left), centered otherwise
-        let panel_w = 414.0;
+        let panel_w = self.cfg.panel_width_px.clamp(360.0, 660.0);
         let panel_l = match self.cfg.dock() {
             DockMode::Right => (win_r as f32 / sc) - 12.0 - panel_w,
             DockMode::Left => (win_l as f32 / sc) + 12.0,
@@ -699,7 +716,7 @@ impl HyperGitView {
         };
         // Track spans inside 12px pane pad + 11px card pad + 10px slider pad = 33px each side
         let track_l = panel_l + 33.0;
-        let track_w = panel_w - 66.0;
+        let track_w = (panel_w - 66.0).max(120.0);
         let cur_l = cx_px as f32 / sc;
         let frac = ((cur_l - track_l) / track_w).clamp(0.0, 1.0);
         match sl {
@@ -718,6 +735,24 @@ impl HyperGitView {
                     self.rig.set_glass_sheen(v, MotionPreset::Reduced);
                     self.reload_theme_now(Some(window), cx);
                 }
+            }
+            ActiveSlider::FontScale => {
+                let v = ((0.80 + frac * (1.50 - 0.80)) * 20.0).round() / 20.0;
+                let v = v.clamp(0.80, 1.50);
+                if (v - self.cfg.font_scale).abs() > 0.005 {
+                    self.cfg.font_scale = v;
+                    self.reload_theme_now(Some(window), cx);
+                }
+            }
+            ActiveSlider::PanelWidth => {
+                let v = ((360.0 + frac * (660.0 - 360.0)) / 4.0).round() * 4.0;
+                self.cfg.panel_width_px = v.clamp(360.0, 660.0);
+                cx.notify();
+            }
+            ActiveSlider::PanelHeight => {
+                let v = ((520.0 + frac * (1080.0 - 520.0)) / 10.0).round() * 10.0;
+                self.cfg.panel_height_px = v.clamp(520.0, 1080.0);
+                cx.notify();
             }
             ActiveSlider::ColorHue => {
                 self.picker_h = frac * 359.0;
@@ -742,11 +777,38 @@ impl HyperGitView {
 
     pub fn finish_slider(&mut self, cx: &mut Context<Self>) {
         if let Some(sl) = self.active_slider.take() {
-            if matches!(sl, ActiveSlider::Opacity | ActiveSlider::Sheen) {
+            if matches!(
+                sl,
+                ActiveSlider::Opacity
+                    | ActiveSlider::Sheen
+                    | ActiveSlider::FontScale
+                    | ActiveSlider::PanelWidth
+                    | ActiveSlider::PanelHeight
+            ) {
                 config::save(&self.cfg);
+            }
+            if matches!(sl, ActiveSlider::PanelWidth | ActiveSlider::PanelHeight) {
+                self.apply_panel_dimensions_async();
             }
             cx.notify();
         }
+    }
+
+    fn apply_panel_dimensions_async(&mut self) {
+        let win_w_l = self.cfg.panel_width_px.clamp(360.0, 660.0) + 38.0;
+        let win_h_l = self.cfg.panel_height_px.clamp(520.0, 1080.0) + 32.0;
+        platform::resize_panel_async(
+            self.hwnd,
+            self.cfg.dock(),
+            self.cfg.dock_pos_frac,
+            self.cfg.dock_mon_x,
+            self.cfg.dock_mon_y,
+            self.cfg.float_x,
+            self.cfg.float_y,
+            win_w_l,
+            win_h_l,
+            self.scale,
+        );
     }
 
     pub fn sync_dock_geometry(&mut self, scale: f32, apply_clip: bool, cx: &mut Context<Self>) {
@@ -2041,7 +2103,7 @@ impl HyperGitView {
             .bg(bg)
             .border_1()
             .border_color(bdr)
-            .text_size(px(11.2))
+            .text_size(self.palette.fs(11.2))
             .font_weight(FontWeight::MEDIUM)
             .text_color(fg)
             .flex()
@@ -2076,7 +2138,7 @@ impl HyperGitView {
             .border_1()
             .border_color(rim)
             .text_color(fg)
-            .text_size(px(11.6))
+            .text_size(self.palette.fs(11.6))
             .font_weight(FontWeight::SEMIBOLD)
             .flex()
             .items_center()
@@ -2109,7 +2171,7 @@ impl HyperGitView {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .text_size(px(10.2))
+                            .text_size(p.fs(10.2))
                             .font_weight(FontWeight::BOLD)
                             .text_color(if sec == FileSection::Conflicted { p.danger } else { p.text_dim })
                             .child(p.tr(*title))
@@ -2119,7 +2181,7 @@ impl HyperGitView {
                                     .py(px(0.5))
                                     .rounded(px(99.0))
                                     .bg(p.surface)
-                                    .text_size(px(9.8))
+                                    .text_size(p.fs(9.8))
                                     .text_color(p.text)
                                     .child(count.to_string()),
                             ),
@@ -2199,7 +2261,7 @@ impl HyperGitView {
                             .rounded(px(5.0))
                             .bg(badge_bg)
                             .text_color(badge_fg)
-                            .text_size(px(9.8))
+                            .text_size(p.fs(9.8))
                             .font_weight(FontWeight::BOLD)
                             .flex()
                             .items_center()
@@ -2214,9 +2276,9 @@ impl HyperGitView {
                             .items_center()
                             .gap(px(6.0))
                             .overflow_hidden()
-                            .child(div().text_size(px(12.0)).text_color(p.text).truncate().child(base))
+                            .child(div().text_size(p.fs(12.0)).text_color(p.text).truncate().child(base))
                             .when(!dir_part.is_empty(), |el| {
-                                el.child(div().text_size(px(10.3)).text_color(p.text_muted).truncate().child(dir_part))
+                                el.child(div().text_size(p.fs(10.3)).text_color(p.text_muted).truncate().child(dir_part))
                             }),
                     )
                     .child(
@@ -3468,7 +3530,7 @@ impl HyperGitView {
 
         let p = self.palette.clone();
         // Exact inner track width inside 414px panel -> 12px pane pad -> 11px card pad -> 1px border = 366px
-        let seg_w = 366.0_f32;
+        let seg_w = (self.cfg.panel_width_px.clamp(360.0, 660.0) - 48.0).max(280.0);
         let is_liq = p.is_liquid;
         let surf_vel = self.rig.surface_idx.remaining_delta(now).min(1.0);
         let mode_vel = self.rig.mode_idx.remaining_delta(now).min(1.0);
@@ -4274,6 +4336,283 @@ impl HyperGitView {
                                                     .gap(px(4.5))
                                                     .children(rf_list.into_iter().enumerate().map(|(i, th)| render_swatch_chip(self, format!("rf-th-{i}"), th, false, cx))),
                                             )
+                                    }),
+                            )
+                    })
+                    // ---- DISPLAY, SCALING & TYPOGRAPHY (Font Size, Panel Width/Height, Custom Font Picker) ----
+                    .child({
+                        let fs_val = self.cfg.font_scale.clamp(0.80, 1.50);
+                        let fs_frac = ((fs_val - 0.80) / (1.50 - 0.80)).clamp(0.0, 1.0);
+                        let pw_val = self.cfg.panel_width_px.clamp(360.0, 660.0);
+                        let pw_frac = ((pw_val - 360.0) / (660.0 - 360.0)).clamp(0.0, 1.0);
+                        let ph_val = self.cfg.panel_height_px.clamp(520.0, 1080.0);
+                        let ph_frac = ((ph_val - 520.0) / (1080.0 - 520.0)).clamp(0.0, 1.0);
+                        let sl_track_w = seg_w - 20.0;
+                        let active_font_label = if self.cfg.sync_rustyfiles_font && !p.rf_font.is_empty() {
+                            format!("RustyFiles · {}", p.rf_font)
+                        } else if !self.cfg.custom_font.trim().is_empty() {
+                            format!("Custom · {}", self.cfg.custom_font.trim())
+                        } else {
+                            "System Default".to_string()
+                        };
+                        let fq = self.font_search_input.read(cx).value().trim().to_ascii_lowercase();
+                        let font_open = self.font_picker_open;
+                        let q_fonts = self.quick_fonts.clone();
+                        let filtered_fonts: Vec<String> = if font_open {
+                            self.installed_fonts
+                                .iter()
+                                .filter(|f| fq.is_empty() || f.to_ascii_lowercase().contains(&fq))
+                                .take(80)
+                                .cloned()
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        div()
+                            .p(px(11.0))
+                            .rounded(px(14.0))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(vec_icon(IconName::Type, 13.5, p.accent))
+                                            .child(div().text_size(p.fs(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(p.tr("Display & Typography"))),
+                                    )
+                                    .child(self.chip_btn("disp-reset", Some(IconName::RefreshCw), p.tr("Reset"), false, false, cx.listener(|this, _, window, cx| {
+                                        this.cfg.font_scale = 1.0;
+                                        this.cfg.panel_width_px = 414.0;
+                                        this.cfg.panel_height_px = 778.0;
+                                        this.cfg.custom_font.clear();
+                                        config::save(&this.cfg);
+                                        this.apply_panel_dimensions_async();
+                                        this.reload_theme_now(Some(window), cx);
+                                    }))),
+                            )
+                            // Font Size slider + presets
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div().flex().items_center().justify_between()
+                                            .child(div().text_size(p.fs(10.0)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child(p.tr("FONT SIZE")))
+                                            .child(div().text_size(p.fs(10.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.accent).child(format!("{}%", (fs_val * 100.0).round() as i32))),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("sl-font-scale")
+                                            .px(px(10.0))
+                                            .h(px(20.0))
+                                            .flex()
+                                            .items_center()
+                                            .relative()
+                                            .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                                this.active_slider = Some(ActiveSlider::FontScale);
+                                                let (cx_px, _) = platform::cursor_pos();
+                                                let (wl, _, wr, _) = platform::window_rect(this.hwnd);
+                                                this.update_slider_from_cursor(cx_px, wl, wr, this.scale, window, cx);
+                                            }))
+                                            .child(div().w_full().h(px(4.5)).rounded(px(99.0)).bg(p.surface_active).overflow_hidden().child(div().h_full().w(relative(fs_frac)).rounded(px(99.0)).bg(p.accent)))
+                                            .child(render_crystal_thumb(&p, sl_track_w, fs_frac, self.active_slider == Some(ActiveSlider::FontScale))),
+                                    )
+                                    .child(
+                                        div().flex().flex_wrap().gap(px(4.0)).children([(0.90f32, "90%"), (1.00, "100%"), (1.15, "115%"), (1.30, "130%"), (1.50, "150%")].into_iter().map(|(val, lbl)| {
+                                            self.chip_btn(format!("fs-{lbl}"), None, lbl, (fs_val - val).abs() < 0.02, false, cx.listener(move |this, _, window, cx| {
+                                                this.cfg.font_scale = val;
+                                                config::save(&this.cfg);
+                                                this.reload_theme_now(Some(window), cx);
+                                            }))
+                                        })),
+                                    ),
+                            )
+                            // Panel Width slider + presets
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div().flex().items_center().justify_between()
+                                            .child(div().text_size(p.fs(10.0)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child(p.tr("PANEL WIDTH")))
+                                            .child(div().text_size(p.fs(10.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.accent).child(format!("{} px", pw_val.round() as i32))),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("sl-panel-w")
+                                            .px(px(10.0))
+                                            .h(px(20.0))
+                                            .flex()
+                                            .items_center()
+                                            .relative()
+                                            .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                                this.active_slider = Some(ActiveSlider::PanelWidth);
+                                                let (cx_px, _) = platform::cursor_pos();
+                                                let (wl, _, wr, _) = platform::window_rect(this.hwnd);
+                                                this.update_slider_from_cursor(cx_px, wl, wr, this.scale, window, cx);
+                                            }))
+                                            .child(div().w_full().h(px(4.5)).rounded(px(99.0)).bg(p.surface_active).overflow_hidden().child(div().h_full().w(relative(pw_frac)).rounded(px(99.0)).bg(p.accent)))
+                                            .child(render_crystal_thumb(&p, sl_track_w, pw_frac, self.active_slider == Some(ActiveSlider::PanelWidth))),
+                                    )
+                                    .child(
+                                        div().flex().flex_wrap().gap(px(4.0)).children([(380.0f32, "Compact"), (414.0, "Default"), (490.0, "Wide"), (580.0, "XL")].into_iter().map(|(val, lbl)| {
+                                            self.chip_btn(format!("pw-{lbl}"), None, lbl, (pw_val - val).abs() < 8.0, false, cx.listener(move |this, _, _, cx| {
+                                                this.cfg.panel_width_px = val;
+                                                config::save(&this.cfg);
+                                                this.apply_panel_dimensions_async();
+                                                cx.notify();
+                                            }))
+                                        })),
+                                    ),
+                            )
+                            // Panel Height slider + presets
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div().flex().items_center().justify_between()
+                                            .child(div().text_size(p.fs(10.0)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child(p.tr("PANEL HEIGHT")))
+                                            .child(div().text_size(p.fs(10.2)).font_weight(FontWeight::SEMIBOLD).text_color(p.accent).child(format!("{} px", ph_val.round() as i32))),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("sl-panel-h")
+                                            .px(px(10.0))
+                                            .h(px(20.0))
+                                            .flex()
+                                            .items_center()
+                                            .relative()
+                                            .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                                this.active_slider = Some(ActiveSlider::PanelHeight);
+                                                let (cx_px, _) = platform::cursor_pos();
+                                                let (wl, _, wr, _) = platform::window_rect(this.hwnd);
+                                                this.update_slider_from_cursor(cx_px, wl, wr, this.scale, window, cx);
+                                            }))
+                                            .child(div().w_full().h(px(4.5)).rounded(px(99.0)).bg(p.surface_active).overflow_hidden().child(div().h_full().w(relative(ph_frac)).rounded(px(99.0)).bg(p.accent)))
+                                            .child(render_crystal_thumb(&p, sl_track_w, ph_frac, self.active_slider == Some(ActiveSlider::PanelHeight))),
+                                    )
+                                    .child(
+                                        div().flex().flex_wrap().gap(px(4.0)).children([(620.0f32, "Short"), (778.0, "Default"), (920.0, "Tall")].into_iter().map(|(val, lbl)| {
+                                            self.chip_btn(format!("ph-{lbl}"), None, lbl, (ph_val - val).abs() < 12.0, false, cx.listener(move |this, _, _, cx| {
+                                                this.cfg.panel_height_px = val;
+                                                config::save(&this.cfg);
+                                                this.apply_panel_dimensions_async();
+                                                cx.notify();
+                                            }))
+                                        })),
+                                    ),
+                            )
+                            // Font Family selector (works with OR without RustyFiles!)
+                            .child(
+                                div()
+                                    .pt(px(5.0))
+                                    .border_t_1()
+                                    .border_color(p.border)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div().flex().flex_col().min_w_0().flex_1()
+                                                    .child(div().text_size(p.fs(10.0)).font_weight(FontWeight::MEDIUM).text_color(p.text_muted).child(p.tr("FONT FAMILY")))
+                                                    .child(div().text_size(p.fs(10.8)).font_weight(FontWeight::MEDIUM).text_color(p.text).truncate().child(active_font_label)),
+                                            )
+                                            .child(self.chip_btn("font-picker-tg", Some(IconName::Type), if font_open { p.tr("Close") } else { p.tr("Choose Font") }, font_open, false, cx.listener(|this, _, _, cx| {
+                                                this.font_picker_open = !this.font_picker_open;
+                                                cx.notify();
+                                            }))),
+                                    )
+                                    .when(font_open, |el| {
+                                        el.child(
+                                            div()
+                                                .p(px(8.0))
+                                                .rounded(px(10.0))
+                                                .bg(p.input_bg)
+                                                .border_1()
+                                                .border_color(p.border)
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div().h(px(28.0)).px(px(8.0)).rounded(px(7.5)).bg(p.surface).border_1().border_color(p.border)
+                                                        .flex().items_center()
+                                                        .child(div().flex_1().min_w_0().child(Input::new(&self.font_search_input).appearance(false))),
+                                                )
+                                                .child(
+                                                    div().flex().flex_wrap().gap(px(4.0))
+                                                        .child(self.chip_btn("fnt-sys", None, "System Default", !self.cfg.sync_rustyfiles_font && self.cfg.custom_font.is_empty(), false, cx.listener(|this, _, window, cx| {
+                                                            this.cfg.sync_rustyfiles_font = false;
+                                                            this.cfg.custom_font.clear();
+                                                            config::save(&this.cfg);
+                                                            this.reload_theme_now(Some(window), cx);
+                                                        })))
+                                                        .children(q_fonts.into_iter().enumerate().map(|(i, fnm)| {
+                                                            let active = !self.cfg.sync_rustyfiles_font && self.cfg.custom_font.eq_ignore_ascii_case(&fnm);
+                                                            let f_set = fnm.clone();
+                                                            self.chip_btn(format!("fnt-q-{i}"), None, fnm, active, false, cx.listener(move |this, _, window, cx| {
+                                                                this.cfg.sync_rustyfiles_font = false;
+                                                                this.cfg.custom_font = f_set.clone();
+                                                                config::save(&this.cfg);
+                                                                this.reload_theme_now(Some(window), cx);
+                                                            }))
+                                                        })),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("font-list-scroll")
+                                                        .h(px(164.0))
+                                                        .overflow_y_scroll()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(2.0))
+                                                        .children(filtered_fonts.into_iter().enumerate().map(|(i, fnm)| {
+                                                            let active = !self.cfg.sync_rustyfiles_font && self.cfg.custom_font.eq_ignore_ascii_case(&fnm);
+                                                            let f_pick = fnm.clone();
+                                                            let hov = p.surface_hover;
+                                                            div()
+                                                                .id(ElementId::Name(format!("fnt-row-{i}").into()))
+                                                                .px(px(8.0))
+                                                                .py(px(4.5))
+                                                                .rounded(px(7.0))
+                                                                .bg(if active { p.accent_soft } else { rgba(0).into() })
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .cursor_pointer()
+                                                                .hover(move |s| if active { s } else { s.bg(hov) })
+                                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                                    this.cfg.sync_rustyfiles_font = false;
+                                                                    this.cfg.custom_font = f_pick.clone();
+                                                                    config::save(&this.cfg);
+                                                                    this.reload_theme_now(Some(window), cx);
+                                                                }))
+                                                                .child(div().text_size(p.fs(11.0)).font_family(fnm.clone()).text_color(if active { p.accent } else { p.text }).truncate().child(fnm))
+                                                                .when(active, |r| r.child(vec_icon(IconName::Check, 12.0, p.accent)))
+                                                        })),
+                                                ),
+                                        )
                                     }),
                             )
                     })
@@ -5294,7 +5633,7 @@ impl HyperGitView {
                                                     .rounded(px(99.0))
                                                     .bg(if dirty_repo_cnt > 0 { p.warn_bg } else { p.ok_bg })
                                                     .text_color(if dirty_repo_cnt > 0 { p.warn } else { p.ok })
-                                                    .text_size(px(9.2))
+                                                    .text_size(p.fs(9.2))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .child(header_summary_txt.clone()),
                                             )
@@ -5518,7 +5857,7 @@ impl HyperGitView {
                                                                     .py(px(0.5))
                                                                     .rounded(px(4.5))
                                                                     .bg(p.input_bg)
-                                                                    .text_size(px(8.8))
+                                                                    .text_size(p.fs(8.8))
                                                                     .text_color(p.text_muted)
                                                                     .max_w(px(76.0))
                                                                     .truncate()
@@ -5543,7 +5882,7 @@ impl HyperGitView {
                                                     .rounded(px(6.0))
                                                     .bg(pbg)
                                                     .text_color(pfg)
-                                                    .text_size(px(9.0))
+                                                    .text_size(p.fs(9.0))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .child(plbl),
                                             )
@@ -5683,7 +6022,7 @@ impl HyperGitView {
                                             .bg(p.input_bg)
                                             .border_1()
                                             .border_color(p.border)
-                                            .text_size(px(8.8))
+                                            .text_size(p.fs(8.8))
                                             .text_color(p.text_muted)
                                             .child("origin"),
                                     )
@@ -6258,8 +6597,8 @@ impl Render for HyperGitView {
         }
 
         // ---- RESTING / MORPHING ISLAND GEOMETRY FOR ALL 4 DOCK MODES ----
-        let target_w = 414.0_f32;
-        let target_h = win_h - 32.0;
+        let target_w = self.cfg.panel_width_px.clamp(360.0, 660.0).min((win_w - 24.0).max(320.0));
+        let target_h = self.cfg.panel_height_px.clamp(520.0, 1080.0).min((win_h - 32.0).max(360.0));
         let w_clamped = w_raw.clamp(0.0, 1.0);
         let h_clamped = h_raw.clamp(0.0, 1.0);
 
@@ -6282,7 +6621,7 @@ impl Render for HyperGitView {
             }
         };
 
-        let cur_w = (pill_w + (target_w - pill_w) * w_raw).clamp(22.0, 438.0);
+        let cur_w = (pill_w + (target_w - pill_w) * w_raw).clamp(22.0, (target_w + 24.0).min(win_w));
         let cur_h = (pill_h + (target_h - pill_h) * h_raw).clamp(30.0, win_h - 10.0);
         let radius = (pill_rad + (22.0 - pill_rad) * w_clamped).min(cur_w.min(cur_h) * 0.5);
 

@@ -314,6 +314,7 @@ pub mod platform {
 
     enum WinCmd {
         InitIsland { hwnd: isize, dock: DockMode, dock_frac: f32, dock_mon_x: i32, dock_mon_y: i32, float_x: i32, float_y: i32 },
+        ResizeAndDock { hwnd: isize, dock: DockMode, dock_frac: f32, dock_mon_x: i32, dock_mon_y: i32, float_x: i32, float_y: i32, phys_w: i32, phys_h: i32 },
         InitPopup { hwnd: isize, center_x: i32, center_y: i32, logical_w: f32, logical_h: f32, scale: f32 },
         InitModal { hwnd: isize, center_x: i32, center_y: i32, logical_w: f32, logical_h: f32, scale: f32 },
         Move { hwnd: isize, x: i32, y: i32 },
@@ -353,6 +354,25 @@ pub mod platform {
         match cmd {
             WinCmd::InitIsland { hwnd, dock, dock_frac, dock_mon_x, dock_mon_y, float_x, float_y } => {
                 init_island_sync(hwnd, dock, dock_frac, dock_mon_x, dock_mon_y, float_x, float_y);
+            }
+            WinCmd::ResizeAndDock { hwnd, dock, dock_frac, dock_mon_x, dock_mon_y, float_x, float_y, phys_w, phys_h } => {
+                if hwnd != 0 {
+                    unsafe {
+                        let wa = if dock == DockMode::Float && float_x > -90000 && float_y > -90000 {
+                            work_area_for_point(float_x, float_y)
+                        } else if dock != DockMode::Float && dock_mon_x > -90000 && dock_mon_y > -90000 {
+                            work_area_for_point(dock_mon_x, dock_mon_y)
+                        } else {
+                            primary_work_area()
+                        };
+                        let max_w = (wa.2 - wa.0 - 16).max(320);
+                        let max_h = (wa.3 - wa.1 - 16).max(360);
+                        let tw = phys_w.clamp(320, max_w);
+                        let th = phys_h.clamp(360, max_h);
+                        let (wx, wy, _, _) = compute_dock_layout(dock, dock_frac, float_x, float_y, wa, tw, th, 1.0);
+                        let _ = SetWindowPos(HWND(hwnd as *mut _), Some(HWND_TOPMOST), wx, wy, tw, th, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                    }
+                }
             }
             WinCmd::InitPopup { hwnd, center_x, center_y, logical_w, logical_h, scale } => {
                 init_popup_sync(hwnd, center_x, center_y, logical_w, logical_h, scale);
@@ -675,6 +695,14 @@ pub mod platform {
 
     pub fn init_island_async(hwnd_raw: isize, dock: DockMode, dock_frac: f32, dock_mon_x: i32, dock_mon_y: i32, float_x: i32, float_y: i32) {
         let _ = worker().send(WinCmd::InitIsland { hwnd: hwnd_raw, dock, dock_frac, dock_mon_x, dock_mon_y, float_x, float_y });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resize_panel_async(hwnd_raw: isize, dock: DockMode, dock_frac: f32, dock_mon_x: i32, dock_mon_y: i32, float_x: i32, float_y: i32, logical_w: f32, logical_h: f32, scale: f32) {
+        let sc = scale.max(0.5);
+        let phys_w = (logical_w * sc).round() as i32;
+        let phys_h = (logical_h * sc).round() as i32;
+        let _ = worker().send(WinCmd::ResizeAndDock { hwnd: hwnd_raw, dock, dock_frac, dock_mon_x, dock_mon_y, float_x, float_y, phys_w, phys_h });
     }
 
     pub fn move_window_async(hwnd_raw: isize, x: i32, y: i32) {

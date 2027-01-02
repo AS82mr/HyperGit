@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use gpui_kit::{Hsla, rgb, rgba};
 
@@ -141,6 +142,125 @@ pub fn ensure_themes_dir() -> PathBuf {
     let dir = hypergit_themes_dir();
     let _ = fs::create_dir_all(&dir);
     dir
+}
+
+pub fn clean_font_family_name(raw: &str) -> Option<String> {
+    let mut s = raw.trim().to_string();
+    for suffix in ["(TrueType)", "(OpenType)", "(All res)"] {
+        if let Some(pos) = s.find(suffix) {
+            s.truncate(pos);
+        }
+    }
+    if let Some(pos) = s.find(" & ") {
+        s.truncate(pos);
+    }
+    let mut s = s.trim().to_string();
+    if s.is_empty() || s.starts_with('@') {
+        return None;
+    }
+    const STYLE_WORDS: &[&str] = &[
+        "italic", "oblique", "bold", "semibold", "semi-bold", "demibold", "extrabold", "extra-bold",
+        "ultrabold", "extralight", "extra-light", "ultralight", "light", "medium", "regular",
+        "thin", "black", "heavy", "condensed", "narrow", "compressed", "expanded",
+    ];
+    loop {
+        let trimmed = s.trim();
+        let Some((head, tail)) = trimmed.rsplit_once(' ') else { break };
+        if STYLE_WORDS.contains(&tail.to_ascii_lowercase().as_str()) && !head.trim().is_empty() {
+            s = head.trim().to_string();
+        } else {
+            break;
+        }
+    }
+    let out = s.trim().to_string();
+    (!out.is_empty()).then_some(out)
+}
+
+pub fn list_system_fonts() -> Vec<String> {
+    static FONTS: OnceLock<Vec<String>> = OnceLock::new();
+    FONTS.get_or_init(|| {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut list: Vec<String> = Vec::new();
+        #[cfg(windows)]
+        unsafe {
+            use std::ffi::OsStr;
+            use std::os::windows::ffi::OsStrExt;
+            use windows::Win32::System::Registry::{
+                HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumValueW, RegOpenKeyExW,
+            };
+            use windows::core::{PCWSTR, PWSTR};
+
+            let subkey: Vec<u16> = OsStr::new(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts")
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+            for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+                let mut hkey = Default::default();
+                if RegOpenKeyExW(root, PCWSTR(subkey.as_ptr()), Some(0), KEY_READ, &mut hkey).is_err() {
+                    continue;
+                }
+                let mut idx = 0u32;
+                let mut name_buf = [0u16; 512];
+                loop {
+                    let mut name_len = name_buf.len() as u32;
+                    let res = RegEnumValueW(
+                        hkey,
+                        idx,
+                        Some(PWSTR(name_buf.as_mut_ptr())),
+                        &mut name_len,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                    if res.is_err() {
+                        break;
+                    }
+                    idx += 1;
+                    let raw_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                    if let Some(fam) = clean_font_family_name(&raw_name) {
+                        if seen.insert(fam.to_ascii_lowercase()) {
+                            list.push(fam);
+                        }
+                    }
+                }
+                let _ = RegCloseKey(hkey);
+            }
+        }
+        list.sort_by_key(|a| a.to_ascii_lowercase());
+        list
+    }).clone()
+}
+
+pub fn quick_fonts() -> Vec<String> {
+    const PREFERRED: &[&str] = &[
+        "Segoe UI Variable",
+        "Segoe UI",
+        "Inter",
+        "JetBrains Mono",
+        "Cascadia Code",
+        "Cascadia Mono",
+        "Consolas",
+        "Fira Code",
+        "Roboto",
+        "SF Pro Display",
+        "Bahnschrift",
+        "Arial",
+        "Verdana",
+    ];
+    let all = list_system_fonts();
+    let mut out = Vec::new();
+    for want in PREFERRED {
+        if let Some(hit) = all.iter().find(|f| f.eq_ignore_ascii_case(want) || f.to_ascii_lowercase().starts_with(&want.to_ascii_lowercase())) {
+            if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(hit)) {
+                out.push(hit.clone());
+                if out.len() >= 8 {
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn pretty_theme_name(folder: &str) -> String {
@@ -768,11 +888,13 @@ fn palette_from_look(cfg: &Config, lf: &LookFile) -> Palette {
     let is_liquid = material == WindowMaterial::Glass;
     let is_oled = is_black;
 
-    let text_scale = if lf.text_percent > 0 {
+    let user_scale = cfg.font_scale.clamp(0.80, 1.50);
+    let rf_scale = if lf.text_percent > 0 {
         (lf.text_percent as f32 / 100.0).clamp(0.85, 1.30)
     } else {
         1.0
     };
+    let text_scale = (rf_scale * user_scale).clamp(0.75, 1.75);
     let language = if !cfg.language_override.trim().is_empty() && !cfg.language_override.eq_ignore_ascii_case("auto") {
         cfg.language_override.trim().to_string()
     } else if !lf.language.trim().is_empty() {
@@ -781,8 +903,11 @@ fn palette_from_look(cfg: &Config, lf: &LookFile) -> Palette {
         look::cli_look().lang.unwrap_or_else(|| "en".into())
     };
     let rf_font = lf.font.trim().to_string();
+    let custom_font = cfg.custom_font.trim().to_string();
     let font_family = if cfg.sync_rustyfiles_font && !rf_font.is_empty() {
         Some(rf_font.clone())
+    } else if !custom_font.is_empty() {
+        Some(custom_font)
     } else {
         None
     };
@@ -1239,8 +1364,12 @@ pub fn load_palette_with_look(cfg: &Config, look_file: Option<&LookFile>) -> Pal
         rgb(0xFFFFFF).into()
     };
 
+    let user_scale = cfg.font_scale.clamp(0.80, 1.50);
+    let custom_font = cfg.custom_font.trim().to_string();
     let font_family = if cfg.sync_rustyfiles_font && rf_found && !rf_font.is_empty() {
         Some(rf_font.clone())
+    } else if !custom_font.is_empty() {
+        Some(custom_font)
     } else {
         None
     };
@@ -1430,7 +1559,7 @@ pub fn load_palette_with_look(cfg: &Config, look_file: Option<&LookFile>) -> Pal
             font_family,
             material,
             glass_params,
-            text_scale: 1.0,
+            text_scale: user_scale,
             look_active: false,
             language: cli_lang,
         }
@@ -1576,9 +1705,44 @@ pub fn load_palette_with_look(cfg: &Config, look_file: Option<&LookFile>) -> Pal
             font_family,
             material,
             glass_params,
-            text_scale: 1.0,
+            text_scale: user_scale,
             look_active: false,
             language: cli_lang,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleans_windows_registry_font_names() {
+        assert_eq!(clean_font_family_name("JetBrains Mono Bold Italic (TrueType)"), Some("JetBrains Mono".into()));
+        assert_eq!(clean_font_family_name("Segoe UI Variable Text Semibold (TrueType)"), Some("Segoe UI Variable Text".into()));
+        assert_eq!(clean_font_family_name("Calibri & Cambria (TrueType)"), Some("Calibri".into()));
+        assert_eq!(clean_font_family_name("@Malgun Gothic"), None);
+    }
+
+    #[test]
+    fn applies_font_scale_and_custom_font_in_standalone_and_look_modes() {
+        let mut cfg = Config::default();
+        cfg.sync_rustyfiles_theme = false;
+        cfg.sync_rustyfiles_font = false;
+        cfg.font_scale = 1.25;
+        cfg.custom_font = "Consolas".into();
+        let p = load_palette_with_look(&cfg, None);
+        assert_eq!(p.text_scale, 1.25);
+        assert_eq!(p.font_family.as_deref(), Some("Consolas"));
+        assert_eq!(f32::from(p.fs(12.0)), 15.0);
+
+        let mut lf = LookFile::default();
+        lf.text_percent = 110;
+        lf.font = "Inter".into();
+        cfg.sync_rustyfiles_theme = true;
+        cfg.sync_rustyfiles_font = true;
+        let p2 = load_palette_with_look(&cfg, Some(&lf));
+        assert!((p2.text_scale - 1.375).abs() < 0.001);
+        assert_eq!(p2.font_family.as_deref(), Some("Inter"));
     }
 }

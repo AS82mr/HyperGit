@@ -92,6 +92,18 @@ fn default_saved_groups() -> Vec<String> {
     vec!["Work".into(), "Personal".into(), "OSS".into()]
 }
 
+fn default_font_scale() -> f32 {
+    1.0
+}
+
+fn default_panel_width() -> f32 {
+    414.0
+}
+
+fn default_panel_height() -> f32 {
+    778.0
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DockMode {
     Right,
@@ -136,6 +148,14 @@ pub struct Config {
     pub float_y: i32,                  // screen Y center for floating circle (-999999 = unset)
     pub sync_rustyfiles_theme: bool,
     pub sync_rustyfiles_font: bool,
+    #[serde(default)]
+    pub custom_font: String,
+    #[serde(default = "default_font_scale")]
+    pub font_scale: f32,
+    #[serde(default = "default_panel_width")]
+    pub panel_width_px: f32,
+    #[serde(default = "default_panel_height")]
+    pub panel_height_px: f32,
     pub pure_black_notch: bool,        // Pure #000000 MacBook-style notch with no edges & indicators only
     pub rustyfiles_theme_pick: String, // "builtin:*" | "custom:<folder>" | "rf:<folder>"
     pub theme_override: String,        // "dark" | "light"
@@ -181,6 +201,10 @@ impl Default for Config {
             float_y: -999999,
             sync_rustyfiles_theme: true,
             sync_rustyfiles_font: true,
+            custom_font: String::new(),
+            font_scale: 1.0,
+            panel_width_px: 414.0,
+            panel_height_px: 778.0,
             pure_black_notch: false,
             rustyfiles_theme_pick: "builtin:default".into(),
             theme_override: "dark".into(),
@@ -321,6 +345,10 @@ fn sanitize_loaded(mut cfg: Config) -> Config {
     };
     cfg.glass_opacity = cfg.glass_opacity.clamp(0.52, 0.96);
     cfg.glass_sheen = cfg.glass_sheen.clamp(0.0, 1.0);
+    cfg.font_scale = cfg.font_scale.clamp(0.80, 1.50);
+    cfg.panel_width_px = cfg.panel_width_px.clamp(360.0, 660.0);
+    cfg.panel_height_px = cfg.panel_height_px.clamp(520.0, 1080.0);
+    cfg.custom_font = cfg.custom_font.trim().to_string();
     if cfg.theme_override == "auto" {
         cfg.theme_override = "dark".into();
     }
@@ -385,5 +413,19 @@ mod tests {
         assert!(cfg.is_repo_ignored(r"c:\users\dev\myrepo"));
         assert!(!cfg.toggle_repo_ignored(r"c:\users\dev\myrepo/"));
         assert!(!cfg.is_repo_ignored(r"C:\Users\Dev\MyRepo"));
+    }
+
+    #[test]
+    fn sanitizes_font_scale_and_panel_dimensions() {
+        let mut cfg = Config::default();
+        cfg.font_scale = 9.0;
+        cfg.panel_width_px = 100.0;
+        cfg.panel_height_px = 5000.0;
+        cfg.custom_font = "  JetBrains Mono  ".into();
+        let out = super::sanitize_loaded(cfg);
+        assert_eq!(out.font_scale, 1.50);
+        assert_eq!(out.panel_width_px, 360.0);
+        assert_eq!(out.panel_height_px, 1080.0);
+        assert_eq!(out.custom_font, "JetBrains Mono");
     }
 }

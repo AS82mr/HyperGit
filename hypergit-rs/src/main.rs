@@ -141,10 +141,12 @@ fn main() {
             view::bind_keys(cx);
             diff_popup::bind_keys(cx);
 
+            let init_win_w = initial_cfg.panel_width_px.clamp(360.0, 660.0) + 38.0;
+            let init_win_h = initial_cfg.panel_height_px.clamp(520.0, 1080.0) + 32.0;
             let bounds = if let Some(d) = cx.displays().first() {
                 let b = d.bounds();
-                let w = px(PANEL_LOGICAL_W);
-                let h = px(PANEL_LOGICAL_H.min(f32::from(b.size.height) - 40.0));
+                let w = px(init_win_w.min((f32::from(b.size.width) - 24.0).max(360.0)));
+                let h = px(init_win_h.min((f32::from(b.size.height) - 24.0).max(360.0)));
                 let x = match initial_dock {
                     DockMode::Left => b.origin.x,
                     DockMode::Top | DockMode::Float => b.origin.x + (b.size.width - w) * 0.5,

@@ -341,9 +341,13 @@ impl HoldDiffView {
         self.copy_text(all, lbl, cx);
     }
 
+    fn line_h(&self) -> f32 {
+        (LINE_H * self.palette.text_scale).round().max(17.0)
+    }
+
     fn max_scroll(&self, viewport_h: f32) -> f32 {
         let body_h = (viewport_h - HEADER_H - FOOTER_H - 12.0).max(100.0);
-        let content_h = self.lines.len() as f32 * LINE_H;
+        let content_h = self.lines.len() as f32 * self.line_h();
         (content_h - body_h).max(0.0)
     }
 
@@ -402,7 +406,8 @@ impl HoldDiffView {
         let py = f32::from(pos.y);
         let rel_y = py - self.viewport_top_y + self.scroll_y;
         let max_line = self.lines.len() - 1;
-        let line_idx = (rel_y / LINE_H).floor().max(0.0) as usize;
+        let lh = self.line_h();
+        let line_idx = (rel_y / lh).floor().max(0.0) as usize;
         let line = line_idx.min(max_line);
         let line_len = self.lines[line].len();
 
@@ -530,16 +535,17 @@ impl Render for HoldDiffView {
         } else {
             with_alpha_hsla(p.popover_bg, 0.97)
         };
-        let start_idx = (clamped_scroll / LINE_H).floor().max(0.0) as usize;
-        let y_rem = -(clamped_scroll % LINE_H);
-        let vis_count = (body_h / LINE_H).ceil() as usize + 2;
+        let lh = self.line_h();
+        let start_idx = (clamped_scroll / lh).floor().max(0.0) as usize;
+        let y_rem = -(clamped_scroll % lh);
+        let vis_count = (body_h / lh).ceil() as usize + 2;
         let end_idx = (start_idx + vis_count).min(self.lines.len());
 
         let total_lines = self.lines.len();
         let thumb_ratio = if total_lines == 0 {
             1.0
         } else {
-            (body_h / (total_lines as f32 * LINE_H).max(body_h)).clamp(0.08, 1.0)
+            (body_h / (total_lines as f32 * lh).max(body_h)).clamp(0.08, 1.0)
         };
         let track_h = (body_h - 10.0).max(20.0);
         let thumb_h = (track_h * thumb_ratio).max(22.0);
@@ -621,7 +627,7 @@ impl Render for HoldDiffView {
             line_rows.push(
                 div()
                     .w_full()
-                    .h(px(LINE_H))
+                    .h(px(lh))
                     .px(px(LINE_PAD_X))
                     .bg(bg)
                     .flex()
@@ -631,7 +637,7 @@ impl Render for HoldDiffView {
                         div()
                             .w(px(GUTTER_W))
                             .flex_shrink_0()
-                            .text_size(px(10.0))
+                            .text_size(p.fs(10.0))
                             .text_color(if line_has_sel { p.accent } else { p.text_muted })
                             .child(format!("{:>4}", i + 1)),
                     )
@@ -848,7 +854,7 @@ impl Render for HoldDiffView {
                                                         .rounded(px(6.0))
                                                         .bg(p.accent_soft)
                                                         .text_color(p.accent)
-                                                        .text_size(px(10.0))
+                                                        .text_size(p.fs(10.0))
                                                         .font_weight(FontWeight::BOLD)
                                                         .child(self.badge.clone()),
                                                 ),
@@ -876,7 +882,7 @@ impl Render for HoldDiffView {
                                             .rounded(px(99.0))
                                             .bg(p.ok_bg)
                                             .text_color(p.ok)
-                                            .text_size(px(10.2))
+                                            .text_size(p.fs(10.2))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(format!("+{}", self.added)),
                                     )
@@ -887,7 +893,7 @@ impl Render for HoldDiffView {
                                             .rounded(px(99.0))
                                             .bg(p.danger_bg)
                                             .text_color(p.danger)
-                                            .text_size(px(10.2))
+                                            .text_size(p.fs(10.2))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(format!("-{}", self.removed)),
                                     )
@@ -1070,7 +1076,7 @@ impl Render for HoldDiffView {
                         .when(self.loading, |el| {
                             el.flex().items_center().justify_center().child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(p.fs(12.0))
                                     .text_color(p.text_dim)
                                     .child(p.tr("Loading diff preview…")),
                             )
@@ -1078,7 +1084,7 @@ impl Render for HoldDiffView {
                         .when(!self.loading && self.lines.is_empty(), |el| {
                             el.flex().items_center().justify_center().child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(p.fs(12.0))
                                     .text_color(p.text_muted)
                                     .child(p.tr("No diff content.")),
                             )
@@ -1132,7 +1138,7 @@ impl Render for HoldDiffView {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .text_size(px(10.4))
+                        .text_size(p.fs(10.4))
                         .text_color(p.text_muted)
                         .child(if self.loading {
                             p.tr("Preparing diff…").to_string()
