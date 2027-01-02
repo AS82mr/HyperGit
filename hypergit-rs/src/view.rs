@@ -302,6 +302,7 @@ pub struct HyperGitView {
     theme_version: u64,
     available_themes: Vec<ThemeEntry>,
     theme_creator_open: bool,
+    theme_studio_t: Motion,
     theme_draft: CustomThemeDraft,
     active_color_token: usize,
     picker_h: f32,
@@ -338,6 +339,7 @@ pub struct HyperGitView {
     repo_popover: bool,
     repo_popover_entered: bool,
     repo_popover_leave_since: Option<Instant>,
+    repo_popover_opened_at: Instant,
     branch_popover: bool,
     last_popover: PopoverKind,
     confirm: Option<(String, ConfirmAction)>,
@@ -374,9 +376,12 @@ pub struct HyperGitView {
     theme_bg_input: Entity<InputState>,
     font_search_input: Entity<InputState>,
     font_picker_open: bool,
+    font_picker_t: Motion,
     installed_fonts: Vec<String>,
     quick_fonts: Vec<String>,
     settings_cat: SettingsCategory,
+    settings_cat_fade: Motion,
+    settings_cat_dir: f32,
     last_capsule_rect: (f32, f32, f32, f32),
     last_expanded_clip: Option<(i32, i32, i32, i32)>,
     drag_slider_track: Option<(f32, f32)>,
@@ -387,6 +392,7 @@ pub struct HyperGitView {
     settings_scroll_beh: ScrollHandle,
     settings_scroll_sys: ScrollHandle,
     font_list_scroll: ScrollHandle,
+    repo_pop_scroll: ScrollHandle,
     focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -492,6 +498,7 @@ impl HyperGitView {
             palette,
             available_themes,
             theme_creator_open: false,
+            theme_studio_t: Motion::at(SpringSpec::new(26.0, 0.85), 0.0),
             theme_draft: CustomThemeDraft::default(),
             active_color_token: 0,
             picker_h: 48.0,
@@ -526,6 +533,7 @@ impl HyperGitView {
             repo_popover: false,
             repo_popover_entered: false,
             repo_popover_leave_since: None,
+            repo_popover_opened_at: Instant::now() - Duration::from_secs(10),
             branch_popover: false,
             last_popover: PopoverKind::None,
             confirm: None,
@@ -561,9 +569,12 @@ impl HyperGitView {
             theme_bg_input,
             font_search_input,
             font_picker_open: false,
+            font_picker_t: Motion::at(SpringSpec::new(28.0, 0.84), 0.0),
             installed_fonts,
             quick_fonts,
             settings_cat: SettingsCategory::Appearance,
+            settings_cat_fade: Motion::at(SpringSpec::new(36.0, 0.94), 1.0),
+            settings_cat_dir: 1.0,
             last_capsule_rect: (12.0, 16.0, init_panel_w, init_panel_h),
             last_expanded_clip: None,
             drag_slider_track: None,
@@ -574,6 +585,7 @@ impl HyperGitView {
             settings_scroll_beh: ScrollHandle::new(),
             settings_scroll_sys: ScrollHandle::new(),
             font_list_scroll: ScrollHandle::new(),
+            repo_pop_scroll: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             _subs: subs,
         };
@@ -1651,13 +1663,19 @@ impl HyperGitView {
         .detach();
     }
 
-    pub fn tick_repo_popover_hover(&mut self, cursor_in_panel: bool, cx: &mut Context<Self>) {
+    pub fn tick_repo_popover_hover(&mut self, cursor_in_panel: bool, window: &Window, cx: &mut Context<Self>) {
         if !self.repo_popover {
             self.repo_popover_entered = false;
             self.repo_popover_leave_since = None;
             return;
         }
         let now = Instant::now();
+        // Never auto-close during the open bloom grace window or while typing in search.
+        let search_focused = self.repo_search_input.read(cx).focus_handle(cx).is_focused(window);
+        if search_focused || now.duration_since(self.repo_popover_opened_at) < Duration::from_millis(320) {
+            self.repo_popover_leave_since = None;
+            return;
+        }
         if self.repo_popover_entered {
             if let Some(since) = self.repo_popover_leave_since {
                 if now.duration_since(since) >= Duration::from_millis(220) {
@@ -3572,6 +3590,10 @@ impl HyperGitView {
         let cur_cat = self.settings_cat;
         let cat_x = self.rig.settings_cat_idx.sample(now).clamp(0.0, 2.0);
         let cat_vel = self.rig.settings_cat_idx.remaining_delta(now).min(1.0);
+        let cat_fade = self.settings_cat_fade.sample(now).clamp(0.0, 1.0);
+        let cat_slide_x = (1.0 - cat_fade) * 10.0 * self.settings_cat_dir;
+        let studio_t = self.theme_studio_t.sample(now).clamp(0.0, 1.0);
+        let font_t = self.font_picker_t.sample(now).clamp(0.0, 1.0);
         let is_liq = p.is_liquid;
         let surf_vel = self.rig.surface_idx.remaining_delta(now).min(1.0);
         let mode_vel = self.rig.mode_idx.remaining_delta(now).min(1.0);
@@ -3629,9 +3651,15 @@ impl HyperGitView {
                                     .cursor_pointer()
                                     .hover(|s| if active { s } else { s.text_color(p.text) })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.settings_cat = cat;
-                                        this.rig.set_settings_cat_idx(cat as usize, this.motion_preset());
-                                        cx.notify();
+                                        if this.settings_cat != cat {
+                                            this.settings_cat_dir = if (cat as usize) > (this.settings_cat as usize) { 1.0 } else { -1.0 };
+                                            this.settings_cat = cat;
+                                            let now = this.rig.now();
+                                            let anim = this.motion_preset() != MotionPreset::Reduced;
+                                            this.rig.set_settings_cat_idx(cat as usize, this.motion_preset());
+                                            this.settings_cat_fade.snap_and_animate(0.0, 1.0, SpringSpec::new(36.0, 0.94), now, anim);
+                                            cx.notify();
+                                        }
                                     }))
                                     .child(p.tr(lbl))
                             })),
@@ -3652,6 +3680,8 @@ impl HyperGitView {
                             .flex()
                             .flex_col()
                             .gap(px(10.0))
+                            .opacity(0.35 + 0.65 * cat_fade)
+                            .ml(px(cat_slide_x))
                             // ---- APPEARANCE & THEMES CARD ----
                             .when(cur_cat == SettingsCategory::Appearance, |col| col.child({
                         let syncing_rf = self.cfg.sync_rustyfiles_theme && p.rf_found;
@@ -4112,6 +4142,8 @@ impl HyperGitView {
                                                     .gap(px(4.0))
                                                     .child(self.chip_btn("toggle-theme-studio", Some(if self.theme_creator_open { IconName::X } else { IconName::Plus }), if self.theme_creator_open { p.tr("Close") } else { p.tr("New") }, true, false, cx.listener(|this, _, _, cx| {
                                                         this.theme_creator_open = !this.theme_creator_open;
+                                                        let tgt = if this.theme_creator_open { 1.0 } else { 0.0 };
+                                                        this.theme_studio_t.set_target(tgt, this.rig.now(), this.motion_preset() != MotionPreset::Reduced);
                                                         cx.notify();
                                                     })))
                                                     .child(self.chip_btn("open-themes-dir", Some(IconName::FolderOpen), p.tr("Folder"), false, false, cx.listener(|_, _, _, _| {
@@ -4121,7 +4153,7 @@ impl HyperGitView {
                                             ),
                                     )
                                     // Upgraded 6-Token Custom Theme Studio with Built-in Visual HSV Color Picker!
-                                    .when(self.theme_creator_open, |el| {
+                                    .when(studio_t > 0.02, |el| {
                                         let draft = self.theme_draft;
                                         let tok_idx = self.active_color_token.min(5);
                                         let cur_rgb = draft.token(tok_idx);
@@ -4144,14 +4176,20 @@ impl HyperGitView {
 
                                         el.child(
                                             div()
-                                                .p(px(10.0))
-                                                .rounded(px(12.0))
-                                                .bg(p.input_bg)
-                                                .border_1()
-                                                .border_color(p.accent_border)
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(8.0))
+                                                .w_full()
+                                                .max_h(px(540.0 * studio_t))
+                                                .opacity(studio_t)
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .p(px(10.0))
+                                                        .rounded(px(12.0))
+                                                        .bg(p.input_bg)
+                                                        .border_1()
+                                                        .border_color(p.accent_border)
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(8.0))
                                                 .child(
                                                     div()
                                                         .flex()
@@ -4405,6 +4443,7 @@ impl HyperGitView {
                                                                             this.cfg.pre_sync_theme_pick = id;
                                                                             config::save(&this.cfg);
                                                                             this.theme_creator_open = false;
+                                                                            this.theme_studio_t.set_target(0.0, this.rig.now(), this.motion_preset() != MotionPreset::Reduced);
                                                                             this.theme_name_input.update(cx, |inp, cx| inp.set_value("", window, cx));
                                                                             this.reload_theme_now(Some(window), cx);
                                                                             this.notify_toast(ToastKind::Success, this.palette.tr("Custom theme saved!"), this.palette.tr(r"6-token theme saved to %APPDATA%\hypergit\themes"), false, cx);
@@ -4413,6 +4452,7 @@ impl HyperGitView {
                                                                     }
                                                                 }))),
                                                         ),
+                                                ),
                                                 ),
                                         )
                                     })
@@ -4464,7 +4504,7 @@ impl HyperGitView {
                         let fq = self.font_search_input.read(cx).value().trim().to_ascii_lowercase();
                         let font_open = self.font_picker_open;
                         let q_fonts = self.quick_fonts.clone();
-                        let filtered_fonts: Vec<String> = if font_open {
+                        let filtered_fonts: Vec<String> = if font_t > 0.02 {
                             self.installed_fonts
                                 .iter()
                                 .filter(|f| fq.is_empty() || f.to_ascii_lowercase().contains(&fq))
@@ -4677,20 +4717,28 @@ impl HyperGitView {
                                             )
                                             .child(self.chip_btn("font-picker-tg", Some(IconName::Type), if font_open { p.tr("Close") } else { p.tr("Choose Font") }, font_open, false, cx.listener(|this, _, _, cx| {
                                                 this.font_picker_open = !this.font_picker_open;
+                                                let tgt = if this.font_picker_open { 1.0 } else { 0.0 };
+                                                this.font_picker_t.set_target(tgt, this.rig.now(), this.motion_preset() != MotionPreset::Reduced);
                                                 cx.notify();
                                             }))),
                                     )
-                                    .when(font_open, |el| {
+                                    .when(font_t > 0.02, |el| {
                                         el.child(
                                             div()
-                                                .p(px(8.0))
-                                                .rounded(px(10.0))
-                                                .bg(p.input_bg)
-                                                .border_1()
-                                                .border_color(p.border)
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(6.0))
+                                                .w_full()
+                                                .max_h(px(290.0 * font_t))
+                                                .opacity(font_t)
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .p(px(8.0))
+                                                        .rounded(px(10.0))
+                                                        .bg(p.input_bg)
+                                                        .border_1()
+                                                        .border_color(p.border)
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(6.0))
                                                 .child(
                                                     div().h(px(28.0)).px(px(8.0)).rounded(px(7.5)).bg(p.surface).border_1().border_color(p.border)
                                                         .flex().items_center()
@@ -4749,6 +4797,7 @@ impl HyperGitView {
                                                                 .child(div().text_size(p.fs(11.0)).font_family(fnm.clone()).text_color(if active { p.accent } else { p.text }).truncate().child(fnm))
                                                                 .when(active, |r| r.child(vec_icon(IconName::Check, 12.0, p.accent)))
                                                         })),
+                                                ),
                                                 ),
                                         )
                                     }),
@@ -5334,6 +5383,7 @@ impl HyperGitView {
                                 this.branch_popover = false;
                                 let open = this.repo_popover;
                                 if open {
+                                    this.repo_popover_opened_at = Instant::now();
                                     this.last_popover = PopoverKind::Repo;
                                 }
                                 this.rig.set_popover_open(open, this.motion_preset());
@@ -5632,7 +5682,7 @@ impl HyperGitView {
             // Repo Organizer Popover (search, ★ stars/pins, group tags, + Publish!)
             .when((self.repo_popover || self.last_popover == PopoverKind::Repo) && pop_t > 0.015, |el| {
                 let pt_clamped = pop_t.clamp(0.0, 1.0);
-                let y_off = 56.0 - 20.0 * (1.0 - pt_clamped);
+                let y_off = 56.0 - 10.0 * (1.0 - pt_clamped);
                 let x_inset = 12.0 + 10.0 * (1.0 - pt_clamped);
                 let search_q = self.repo_search_input.read(cx).value().trim().to_ascii_lowercase();
                 let active_filter = self.repo_filter.clone();
@@ -5762,8 +5812,12 @@ impl HyperGitView {
                 el.child(
                     div()
                         .id("repo-popover-card")
+                        .occlude()
                         .when(is_repo_open, |d| {
                             d.on_hover(cx.listener(|this, hovered: &bool, _, _| {
+                                if Instant::now().duration_since(this.repo_popover_opened_at) < Duration::from_millis(320) {
+                                    return;
+                                }
                                 if *hovered {
                                     this.repo_popover_entered = true;
                                     this.repo_popover_leave_since = None;
@@ -5904,6 +5958,8 @@ impl HyperGitView {
                                 .id("repo-pop-scroll")
                                 .max_h(px(280.0))
                                 .overflow_y_scroll()
+                                .track_scroll(&self.repo_pop_scroll)
+                                .occlude()
                                 .flex()
                                 .flex_col()
                                 .gap(px(3.0))
@@ -6122,6 +6178,8 @@ impl HyperGitView {
 
                 el.child(
                     div()
+                        .id("branch-popover-card")
+                        .occlude()
                         .absolute()
                         .left(px(x_inset))
                         .right(px(x_inset))
@@ -6149,7 +6207,16 @@ impl HyperGitView {
                                     this.run_git_op(cx, move || git::checkout_branch(&r, &name, true), true, false);
                                 }))),
                         )
-                        .children(self.branches.iter().take(12).enumerate().map(|(i, b)| {
+                        .child(
+                            div()
+                                .id("branch-pop-scroll")
+                                .max_h(px(260.0))
+                                .overflow_y_scroll()
+                                .occlude()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .children(self.branches.iter().take(40).enumerate().map(|(i, b)| {
                             let bn = b.name.clone();
                             let cur = b.current;
                             div()
@@ -6202,6 +6269,7 @@ impl HyperGitView {
                                     )
                                 })
                         })),
+                        ),
                 )
             })
             // Confirm Bar
@@ -6209,6 +6277,8 @@ impl HyperGitView {
                 let act_yes = act.clone();
                 el.child(
                     div()
+                        .id("confirm-card")
+                        .occlude()
                         .absolute()
                         .left(px(12.0))
                         .right(px(12.0))
@@ -6300,6 +6370,8 @@ impl HyperGitView {
                         // Outer rounded card clips ONLY the countdown bar — sparkles fly freely outside!
                         .child(
                             div()
+                                .id("toast-card")
+                                .occlude()
                                 .w_full()
                                 .rounded(px(15.0))
                                 .bg(p.popover_bg)
@@ -6516,6 +6588,7 @@ impl HyperGitView {
                                             .p(px(8.0))
                                             .max_h(px(135.0))
                                             .overflow_y_scroll()
+                                            .occlude()
                                             .rounded(px(9.0))
                                             .bg(p.input_bg)
                                             .border_1()
@@ -7153,7 +7226,14 @@ impl Render for HyperGitView {
 
         // Check AFTER render_panel/render_settings_tab/render_history_tab so newly toggled
         // switches and newly clicked commit accordions kick off 240Hz frames on frame 0!
-        if self.rig.any_moving() || self.commit_body_t.is_moving() || self.lang_picker_t.is_moving() || self.toast.is_some() {
+        if self.rig.any_moving()
+            || self.commit_body_t.is_moving()
+            || self.lang_picker_t.is_moving()
+            || self.font_picker_t.is_moving()
+            || self.theme_studio_t.is_moving()
+            || self.settings_cat_fade.is_moving()
+            || self.toast.is_some()
+        {
             self.anim_frames += 1;
             window.request_animation_frame();
         }

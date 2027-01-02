@@ -630,7 +630,7 @@ fn main() {
                                     && cx_px <= pr + pad
                                     && cy_px >= pt - pad
                                     && cy_px <= pb + pad;
-                                v.tick_repo_popover_hover(inside, cx);
+                                v.tick_repo_popover_hover(inside, window, cx);
                                 if v.cfg.pinned_open || v.interaction_locked(window, cx) || now < v.grace_until || over_pinned_diff {
                                     leave_since = None;
                                 } else if inside {
