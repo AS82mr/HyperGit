@@ -212,6 +212,7 @@ pub struct IslandRig {
     pub mode_idx: Motion,
     pub motion_idx: Motion,
     pub dock_idx: Motion,
+    pub settings_cat_idx: Motion,
     /// Liquid Glass magnifier slider thumb springs.
     pub glass_opacity: Motion,
     pub glass_sheen: Motion,
@@ -249,6 +250,7 @@ impl IslandRig {
             mode_idx: Motion::at(SpringSpec::new(34.0, 0.78), 0.0),
             motion_idx: Motion::at(SpringSpec::new(34.0, 0.78), 0.0),
             dock_idx: Motion::at(SpringSpec::new(34.0, 0.78), 0.0),
+            settings_cat_idx: Motion::at(SpringSpec::new(34.0, 0.80), 0.0),
             glass_opacity: Motion::at(SpringSpec::new(40.0, 0.86), 0.78),
             glass_sheen: Motion::at(SpringSpec::new(40.0, 0.86), 0.68),
             panel_w: Motion::at(SpringSpec::new(28.0, 0.86), 414.0),
@@ -394,6 +396,11 @@ impl IslandRig {
         self.dock_idx.set_target(idx as f32, now, preset != MotionPreset::Reduced);
     }
 
+    pub fn set_settings_cat_idx(&mut self, idx: usize, preset: MotionPreset) {
+        let now = self.now();
+        self.settings_cat_idx.set_target(idx as f32, now, preset != MotionPreset::Reduced);
+    }
+
     pub fn set_glass_opacity(&mut self, v: f32, preset: MotionPreset) {
         let now = self.now();
         self.glass_opacity.set_target(v.clamp(0.52, 0.96), now, preset != MotionPreset::Reduced);
@@ -465,6 +472,7 @@ impl IslandRig {
             || self.mode_idx.is_moving()
             || self.motion_idx.is_moving()
             || self.dock_idx.is_moving()
+            || self.settings_cat_idx.is_moving()
             || self.glass_opacity.is_moving()
             || self.glass_sheen.is_moving()
             || self.panel_w.is_moving()

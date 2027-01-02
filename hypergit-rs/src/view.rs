@@ -41,6 +41,13 @@ enum Tab {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsCategory {
+    Appearance = 0,
+    Behavior = 1,
+    System = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveSlider {
     Opacity,
     Sheen,
@@ -369,9 +376,17 @@ pub struct HyperGitView {
     font_picker_open: bool,
     installed_fonts: Vec<String>,
     quick_fonts: Vec<String>,
+    settings_cat: SettingsCategory,
     last_capsule_rect: (f32, f32, f32, f32),
+    last_expanded_clip: Option<(i32, i32, i32, i32)>,
     drag_slider_track: Option<(f32, f32)>,
-    pending_hwnd_shrink: bool,
+    changes_scroll: UniformListScrollHandle,
+    history_scroll: ScrollHandle,
+    accounts_scroll: ScrollHandle,
+    settings_scroll_app: ScrollHandle,
+    settings_scroll_beh: ScrollHandle,
+    settings_scroll_sys: ScrollHandle,
+    font_list_scroll: ScrollHandle,
     focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -548,9 +563,17 @@ impl HyperGitView {
             font_picker_open: false,
             installed_fonts,
             quick_fonts,
+            settings_cat: SettingsCategory::Appearance,
             last_capsule_rect: (12.0, 16.0, init_panel_w, init_panel_h),
+            last_expanded_clip: None,
             drag_slider_track: None,
-            pending_hwnd_shrink: false,
+            changes_scroll: UniformListScrollHandle::new(),
+            history_scroll: ScrollHandle::new(),
+            accounts_scroll: ScrollHandle::new(),
+            settings_scroll_app: ScrollHandle::new(),
+            settings_scroll_beh: ScrollHandle::new(),
+            settings_scroll_sys: ScrollHandle::new(),
+            font_list_scroll: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             _subs: subs,
         };
@@ -716,51 +739,9 @@ impl HyperGitView {
         self.drag_slider_track = Some((track_l, track_w));
     }
 
-    fn ensure_hwnd_room(&mut self, want_panel_w: f32, want_panel_h: f32, window: &Window) {
-        let sc = window.scale_factor().max(0.5);
-        self.scale = sc;
-        let need_win_w = want_panel_w.clamp(360.0, 660.0) + 38.0;
-        let need_win_h = want_panel_h.clamp(520.0, 1080.0) + 32.0;
-        let vp = window.viewport_size();
-        let cur_win_w = f32::from(vp.width);
-        let cur_win_h = f32::from(vp.height);
-        if need_win_w > cur_win_w + 1.0 || need_win_h > cur_win_h + 1.0 {
-            let win_w_l = need_win_w.max(cur_win_w);
-            let win_h_l = need_win_h.max(cur_win_h);
-            let wa = if self.cfg.dock() == DockMode::Float && self.cfg.float_x > -90000 && self.cfg.float_y > -90000 {
-                platform::work_area_for_point(self.cfg.float_x, self.cfg.float_y)
-            } else if self.cfg.dock() != DockMode::Float && self.cfg.dock_mon_x > -90000 && self.cfg.dock_mon_y > -90000 {
-                platform::work_area_for_point(self.cfg.dock_mon_x, self.cfg.dock_mon_y)
-            } else {
-                platform::primary_work_area()
-            };
-            let phys_w = (win_w_l * sc).round() as i32;
-            let phys_h = (win_h_l * sc).round() as i32;
-            let (_, _, ocx, ocy) = platform::compute_dock_layout(
-                self.cfg.dock(),
-                self.cfg.dock_pos_frac,
-                self.cfg.float_x,
-                self.cfg.float_y,
-                wa,
-                phys_w,
-                phys_h,
-                sc,
-            );
-            self.orb_cx = ocx;
-            self.orb_cy = ocy;
-            platform::resize_panel_async(
-                self.hwnd,
-                self.cfg.dock(),
-                self.cfg.dock_pos_frac,
-                self.cfg.dock_mon_x,
-                self.cfg.dock_mon_y,
-                self.cfg.float_x,
-                self.cfg.float_y,
-                win_w_l,
-                win_h_l,
-                sc,
-            );
-            self.pending_hwnd_shrink = true;
+    fn clear_expanded_clip_for_resize(&mut self) {
+        if self.last_expanded_clip.take().is_some() {
+            platform::clear_clip_async(self.hwnd, false);
         }
     }
 
@@ -856,48 +837,8 @@ impl HyperGitView {
             ) {
                 config::save(&self.cfg);
             }
-            if matches!(sl, ActiveSlider::PanelWidth | ActiveSlider::PanelHeight) {
-                self.pending_hwnd_shrink = true;
-            }
             cx.notify();
         }
-    }
-
-    fn apply_panel_dimensions_async(&mut self) {
-        let sc = self.scale.max(0.5);
-        let win_w_l = self.cfg.panel_width_px.clamp(360.0, 660.0) + 38.0;
-        let win_h_l = self.cfg.panel_height_px.clamp(520.0, 1080.0) + 32.0;
-        let wa = if self.cfg.dock() == DockMode::Float && self.cfg.float_x > -90000 && self.cfg.float_y > -90000 {
-            platform::work_area_for_point(self.cfg.float_x, self.cfg.float_y)
-        } else if self.cfg.dock() != DockMode::Float && self.cfg.dock_mon_x > -90000 && self.cfg.dock_mon_y > -90000 {
-            platform::work_area_for_point(self.cfg.dock_mon_x, self.cfg.dock_mon_y)
-        } else {
-            platform::primary_work_area()
-        };
-        let (_, _, ocx, ocy) = platform::compute_dock_layout(
-            self.cfg.dock(),
-            self.cfg.dock_pos_frac,
-            self.cfg.float_x,
-            self.cfg.float_y,
-            wa,
-            (win_w_l * sc).round() as i32,
-            (win_h_l * sc).round() as i32,
-            sc,
-        );
-        self.orb_cx = ocx;
-        self.orb_cy = ocy;
-        platform::resize_panel_async(
-            self.hwnd,
-            self.cfg.dock(),
-            self.cfg.dock_pos_frac,
-            self.cfg.dock_mon_x,
-            self.cfg.dock_mon_y,
-            self.cfg.float_x,
-            self.cfg.float_y,
-            win_w_l,
-            win_h_l,
-            sc,
-        );
     }
 
     pub fn sync_dock_geometry(&mut self, scale: f32, apply_clip: bool, cx: &mut Context<Self>) {
@@ -1078,6 +1019,7 @@ impl HyperGitView {
         if expand {
             self.rig.set_pill_reveal(1.0, preset);
             self.grace_until = Instant::now() + Duration::from_millis(if focus_commit { 2500 } else { 420 });
+            self.last_expanded_clip = None;
             if self.clip_is_pill {
                 self.clip_is_pill = false;
                 platform::clear_clip_async(self.hwnd, focus_commit);
@@ -1094,6 +1036,7 @@ impl HyperGitView {
                 self.trigger_auth_refresh(cx);
             }
         } else {
+            self.last_expanded_clip = None;
             self.repo_popover = false;
             self.branch_popover = false;
             self.rig.set_popover_open(false, preset);
@@ -2760,6 +2703,7 @@ impl HyperGitView {
                                 .collect()
                         }),
                     )
+                    .track_scroll(&self.changes_scroll)
                     .flex_1()
                     .min_h_0(),
                 )
@@ -2819,6 +2763,7 @@ impl HyperGitView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.history_scroll)
             .p(px(12.0))
             .child(
                 div()
@@ -3252,6 +3197,7 @@ impl HyperGitView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.accounts_scroll)
             .p(px(12.0))
             .child(
                 div()
@@ -3621,25 +3567,93 @@ impl HyperGitView {
         let p = self.palette.clone();
         // Match the ACTUAL live rendered capsule width -> 12px pane pad -> 11px card pad -> 1px border
         let seg_w = (live_panel_w - 48.0).max(240.0);
+        let cat_bar_w = (live_panel_w - 24.0).max(264.0);
+        let cat_slot_w = (cat_bar_w - 2.0) / 3.0;
+        let cur_cat = self.settings_cat;
+        let cat_x = self.rig.settings_cat_idx.sample(now).clamp(0.0, 2.0);
+        let cat_vel = self.rig.settings_cat_idx.remaining_delta(now).min(1.0);
         let is_liq = p.is_liquid;
         let surf_vel = self.rig.surface_idx.remaining_delta(now).min(1.0);
         let mode_vel = self.rig.mode_idx.remaining_delta(now).min(1.0);
         let mot_vel = self.rig.motion_idx.remaining_delta(now).min(1.0);
         let dock_vel = self.rig.dock_idx.remaining_delta(now).min(1.0);
+        let active_scroll = match cur_cat {
+            SettingsCategory::Appearance => &self.settings_scroll_app,
+            SettingsCategory::Behavior => &self.settings_scroll_beh,
+            SettingsCategory::System => &self.settings_scroll_sys,
+        };
+        let scroll_id = match cur_cat {
+            SettingsCategory::Appearance => "settings-scroll-app",
+            SettingsCategory::Behavior => "settings-scroll-beh",
+            SettingsCategory::System => "settings-scroll-sys",
+        };
 
         div()
-            .id("settings-scroll")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .p(px(12.0))
+            .flex()
+            .flex_col()
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    // ---- APPEARANCE & THEMES CARD ----
-                    .child({
+                    .px(px(12.0))
+                    .pt(px(10.0))
+                    .pb(px(4.0))
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(cat_bar_w))
+                            .h(px(30.0))
+                            .rounded(px(10.0))
+                            .bg(p.input_bg)
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .items_center()
+                            .child(render_lens_pill(&p, cat_x * cat_slot_w, cat_slot_w, cat_vel))
+                            .children([
+                                (SettingsCategory::Appearance, "Appearance"),
+                                (SettingsCategory::Behavior, "Behavior"),
+                                (SettingsCategory::System, "System"),
+                            ].into_iter().map(|(cat, lbl)| {
+                                let active = cur_cat == cat;
+                                div()
+                                    .id(ElementId::Name(format!("hg-set-cat-{lbl}").into()))
+                                    .w(px(cat_slot_w))
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(p.fs(10.6))
+                                    .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                    .text_color(if active { if is_liq { p.text } else { p.accent } } else { p.text_dim })
+                                    .cursor_pointer()
+                                    .hover(|s| if active { s } else { s.text_color(p.text) })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings_cat = cat;
+                                        this.rig.set_settings_cat_idx(cat as usize, this.motion_preset());
+                                        cx.notify();
+                                    }))
+                                    .child(p.tr(lbl))
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id(scroll_id)
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(active_scroll)
+                    .px(px(12.0))
+                    .pt(px(6.0))
+                    .pb(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            // ---- APPEARANCE & THEMES CARD ----
+                            .when(cur_cat == SettingsCategory::Appearance, |col| col.child({
                         let syncing_rf = self.cfg.sync_rustyfiles_theme && p.rf_found;
                         let sync_label = if p.look_active && self.cfg.sync_rustyfiles_theme {
                             format!("{} · {}%", p.active_theme_label, (p.text_scale * 100.0).round() as i32)
@@ -4430,9 +4444,9 @@ impl HyperGitView {
                                             )
                                     }),
                             )
-                    })
+                    }))
                     // ---- DISPLAY, SCALING & TYPOGRAPHY (Font Size, Panel Width/Height, Custom Font Picker) ----
-                    .child({
+                    .when(cur_cat == SettingsCategory::Appearance, |col| col.child({
                         let fs_val = self.cfg.font_scale.clamp(0.80, 1.50);
                         let fs_frac = ((fs_val - 0.80) / (1.50 - 0.80)).clamp(0.0, 1.0);
                         let pw_val = self.cfg.panel_width_px.clamp(360.0, 660.0);
@@ -4488,9 +4502,8 @@ impl HyperGitView {
                                         this.cfg.panel_height_px = 778.0;
                                         this.cfg.custom_font.clear();
                                         config::save(&this.cfg);
-                                        this.ensure_hwnd_room(414.0, 778.0, window);
+                                        this.clear_expanded_clip_for_resize();
                                         this.rig.set_panel_size(414.0, 778.0, this.motion_preset());
-                                        this.pending_hwnd_shrink = true;
                                         this.reload_theme_now(Some(window), cx);
                                     }))),
                             )
@@ -4567,7 +4580,7 @@ impl HyperGitView {
                                                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                                                         this.active_slider = Some(ActiveSlider::PanelWidth);
                                                         this.anchor_slider_track(window);
-                                                        this.ensure_hwnd_room(660.0, this.cfg.panel_height_px, window);
+                                                        this.clear_expanded_clip_for_resize();
                                                         let (cx_px, _) = platform::cursor_pos();
                                                         let (wl, _, wr, _) = platform::window_rect(this.hwnd);
                                                         this.update_slider_from_cursor(cx_px, wl, wr, this.scale, window, cx);
@@ -4579,12 +4592,11 @@ impl HyperGitView {
                                     )
                                     .child(
                                         div().flex().flex_wrap().gap(px(4.0)).children([(380.0f32, "Compact"), (414.0, "Default"), (490.0, "Wide"), (580.0, "XL")].into_iter().map(|(val, lbl)| {
-                                            self.chip_btn(format!("pw-{lbl}"), None, lbl, (pw_val - val).abs() < 8.0, false, cx.listener(move |this, _, window, cx| {
+                                            self.chip_btn(format!("pw-{lbl}"), None, p.tr(lbl), (pw_val - val).abs() < 8.0, false, cx.listener(move |this, _, _, cx| {
                                                 this.cfg.panel_width_px = val;
                                                 config::save(&this.cfg);
-                                                this.ensure_hwnd_room(val, this.cfg.panel_height_px, window);
+                                                this.clear_expanded_clip_for_resize();
                                                 this.rig.set_panel_size(val, this.cfg.panel_height_px, this.motion_preset());
-                                                this.pending_hwnd_shrink = true;
                                                 cx.notify();
                                             }))
                                         })),
@@ -4617,7 +4629,7 @@ impl HyperGitView {
                                                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                                                         this.active_slider = Some(ActiveSlider::PanelHeight);
                                                         this.anchor_slider_track(window);
-                                                        this.ensure_hwnd_room(this.cfg.panel_width_px, 1080.0, window);
+                                                        this.clear_expanded_clip_for_resize();
                                                         let (cx_px, _) = platform::cursor_pos();
                                                         let (wl, _, wr, _) = platform::window_rect(this.hwnd);
                                                         this.update_slider_from_cursor(cx_px, wl, wr, this.scale, window, cx);
@@ -4629,12 +4641,11 @@ impl HyperGitView {
                                     )
                                     .child(
                                         div().flex().flex_wrap().gap(px(4.0)).children([(620.0f32, "Short"), (778.0, "Default"), (920.0, "Tall")].into_iter().map(|(val, lbl)| {
-                                            self.chip_btn(format!("ph-{lbl}"), None, lbl, (ph_val - val).abs() < 12.0, false, cx.listener(move |this, _, window, cx| {
+                                            self.chip_btn(format!("ph-{lbl}"), None, p.tr(lbl), (ph_val - val).abs() < 12.0, false, cx.listener(move |this, _, _, cx| {
                                                 this.cfg.panel_height_px = val;
                                                 config::save(&this.cfg);
-                                                this.ensure_hwnd_room(this.cfg.panel_width_px, val, window);
+                                                this.clear_expanded_clip_for_resize();
                                                 this.rig.set_panel_size(this.cfg.panel_width_px, val, this.motion_preset());
-                                                this.pending_hwnd_shrink = true;
                                                 cx.notify();
                                             }))
                                         })),
@@ -4687,7 +4698,7 @@ impl HyperGitView {
                                                 )
                                                 .child(
                                                     div().flex().flex_wrap().gap(px(4.0))
-                                                        .child(self.chip_btn("fnt-sys", None, "System Default", !self.cfg.sync_rustyfiles_font && self.cfg.custom_font.is_empty(), false, cx.listener(|this, _, window, cx| {
+                                                        .child(self.chip_btn("fnt-sys", None, p.tr("System Default"), !self.cfg.sync_rustyfiles_font && self.cfg.custom_font.is_empty(), false, cx.listener(|this, _, window, cx| {
                                                             this.cfg.sync_rustyfiles_font = false;
                                                             this.cfg.custom_font.clear();
                                                             config::save(&this.cfg);
@@ -4709,6 +4720,8 @@ impl HyperGitView {
                                                         .id("font-list-scroll")
                                                         .h(px(164.0))
                                                         .overflow_y_scroll()
+                                                        .track_scroll(&self.font_list_scroll)
+                                                        .occlude()
                                                         .flex()
                                                         .flex_col()
                                                         .gap(px(2.0))
@@ -4740,9 +4753,9 @@ impl HyperGitView {
                                         )
                                     }),
                             )
-                    })
+                    }))
                     // ---- MOTION & FEEL (Universal Spring-Sliding!) ----
-                    .child({
+                    .when(cur_cat == SettingsCategory::Behavior, |col| col.child({
                         let mot_slot_w = (seg_w - 2.0) / 3.0;
                         div()
                             .p(px(11.0))
@@ -4801,13 +4814,14 @@ impl HyperGitView {
                                             .child(p.tr(lbl))
                                     })),
                             )
-                    })
-                    // ---- LANGUAGE SLIDEDOWN PICKER (10 locales, Auto/RustyFiles override) ----
-                    .child({
+                    }))
+                    // ---- LANGUAGE SLIDEDOWN PICKER (11 locales, Auto/RustyFiles override) ----
+                    .when(cur_cat == SettingsCategory::Behavior, |col| col.child({
                         let lang_t = self.lang_picker_t.sample(now).clamp(0.0, 1.0);
                         let cur_opt = self.cfg.language_override.clone();
                         let cur_lbl = crate::i18n::option_label(&cur_opt);
                         let hov_lang = p.surface_hover;
+                        let lang_chip_w = ((seg_w - 6.0) * 0.5).floor().max(110.0);
                         div()
                             .p(px(11.0))
                             .rounded(px(14.0))
@@ -4870,7 +4884,7 @@ impl HyperGitView {
                                 card.child(
                                     div()
                                         .w_full()
-                                        .max_h(px(210.0 * lang_t))
+                                        .max_h(px(250.0 * lang_t))
                                         .opacity(lang_t)
                                         .overflow_hidden()
                                         .pt(px(4.0))
@@ -4889,7 +4903,7 @@ impl HyperGitView {
                                                     let hov = p.surface_hover;
                                                     div()
                                                         .id(ElementId::Name(format!("lang-opt-{code}").into()))
-                                                        .w(px(178.0))
+                                                        .w(px(lang_chip_w))
                                                         .h(px(28.0))
                                                         .px(px(8.5))
                                                         .rounded(px(8.0))
@@ -4923,9 +4937,9 @@ impl HyperGitView {
                                         ),
                                 )
                             })
-                    })
+                    }))
                     // ---- TRACKING & BEHAVIOR ----
-                    .child({
+                    .when(cur_cat == SettingsCategory::Behavior, |col| col.child({
                         let dock_slot_w = (seg_w - 2.0) / 4.0;
                         div()
                             .p(px(11.0))
@@ -5014,45 +5028,6 @@ impl HyperGitView {
                                         ),
                                 )
                             })
-                            .child(self.setting_toggle("set-auto", "Launch at Windows sign-in", None, autostart, t_auto, cx.listener(move |this, _, _, cx| {
-                                let ok = platform::set_autostart(!autostart);
-                                this.toast(ToastMessage::Ui(this.palette.tr(if ok && !autostart { "Auto-start enabled" } else { "Auto-start disabled" }).into()), ok, false, cx);
-                                cx.notify();
-                            })))
-                            .child(self.setting_toggle(
-                                "set-dcislands-hub",
-                                "Sync with dcIslands Hub",
-                                Some(if self.hub_client.is_connected() {
-                                    "Connected · forwarding badge & notifications"
-                                } else {
-                                    "Ready · auto-connects when dcIslands runs"
-                                }),
-                                self.cfg.sync_dcislands_hub,
-                                t_hub,
-                                cx.listener(|this, _, _, cx| {
-                                    this.cfg.sync_dcislands_hub = !this.cfg.sync_dcislands_hub;
-                                    config::save(&this.cfg);
-                                    if this.cfg.sync_dcislands_hub {
-                                        this.hub_client.register(env!("CARGO_PKG_VERSION"), "#00B7C3");
-                                        this.last_hub_sig.clear();
-                                        this.trigger_status_refresh(cx);
-                                    } else {
-                                        this.hub_client.activity("", "", 0, "#00B7C3", false);
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(self.setting_toggle("set-untr", "Show untracked files", None, self.cfg.show_untracked, t_untr, cx.listener(|this, _, _, cx| {
-                                this.cfg.show_untracked = !this.cfg.show_untracked;
-                                config::save(&this.cfg);
-                                this.rebuild_flat_rows();
-                                cx.notify();
-                            })))
-                            .child(self.setting_toggle("set-conf", "Confirm before discarding", None, self.cfg.confirm_discard, t_conf, cx.listener(|this, _, _, cx| {
-                                this.cfg.confirm_discard = !this.cfg.confirm_discard;
-                                config::save(&this.cfg);
-                                cx.notify();
-                            })))
                             .child(self.setting_toggle(
                                 "set-diff-unpin",
                                 "Auto-unpin diff when cursor leaves",
@@ -5065,11 +5040,6 @@ impl HyperGitView {
                                     cx.notify();
                                 }),
                             ))
-                            .child(self.setting_toggle("set-up", "Auto-set upstream on first push", None, self.cfg.default_push_set_upstream, t_up, cx.listener(|this, _, _, cx| {
-                                this.cfg.default_push_set_upstream = !this.cfg.default_push_set_upstream;
-                                config::save(&this.cfg);
-                                cx.notify();
-                            })))
                             // Universal Spring-Sliding 4-Way Island Dock Picker!
                             .child(
                                 div()
@@ -5122,9 +5092,86 @@ impl HyperGitView {
                                     )
                                     .child(div().text_size(p.fs(10.0)).text_color(p.text_muted).child(p.tr("Tip: drag the pill/circle or header grip anywhere to snap or float."))),
                             )
-                    })
+                    }))
+                    // ---- SYSTEM: HUB SYNC (under Behavior) ----
+                    .when(cur_cat == SettingsCategory::Behavior, |col| col.child(
+                        div()
+                            .p(px(11.0))
+                            .rounded(px(14.0))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(self.setting_toggle(
+                                "set-dcislands-hub",
+                                "Sync with dcIslands Hub",
+                                Some(if self.hub_client.is_connected() {
+                                    "Connected · forwarding badge & notifications"
+                                } else {
+                                    "Ready · auto-connects when dcIslands runs"
+                                }),
+                                self.cfg.sync_dcislands_hub,
+                                t_hub,
+                                cx.listener(|this, _, _, cx| {
+                                    this.cfg.sync_dcislands_hub = !this.cfg.sync_dcislands_hub;
+                                    config::save(&this.cfg);
+                                    if this.cfg.sync_dcislands_hub {
+                                        this.hub_client.register(env!("CARGO_PKG_VERSION"), "#00B7C3");
+                                        this.last_hub_sig.clear();
+                                        this.trigger_status_refresh(cx);
+                                    } else {
+                                        this.hub_client.activity("", "", 0, "#00B7C3", false);
+                                    }
+                                    cx.notify();
+                                }),
+                            )),
+                    ))
+                    // ---- GIT & SYSTEM ----
+                    .when(cur_cat == SettingsCategory::System, |col| col.child(
+                        div()
+                            .p(px(11.0))
+                            .rounded(px(14.0))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .mb(px(4.0))
+                                    .child(vec_icon(IconName::Settings2, 13.5, p.accent))
+                                    .child(div().text_size(p.fs(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(p.tr("Git & System"))),
+                            )
+                            .child(self.setting_toggle("set-untr", "Show untracked files", None, self.cfg.show_untracked, t_untr, cx.listener(|this, _, _, cx| {
+                                this.cfg.show_untracked = !this.cfg.show_untracked;
+                                config::save(&this.cfg);
+                                this.rebuild_flat_rows();
+                                cx.notify();
+                            })))
+                            .child(self.setting_toggle("set-conf", "Confirm before discarding", None, self.cfg.confirm_discard, t_conf, cx.listener(|this, _, _, cx| {
+                                this.cfg.confirm_discard = !this.cfg.confirm_discard;
+                                config::save(&this.cfg);
+                                cx.notify();
+                            })))
+                            .child(self.setting_toggle("set-up", "Auto-set upstream on first push", None, self.cfg.default_push_set_upstream, t_up, cx.listener(|this, _, _, cx| {
+                                this.cfg.default_push_set_upstream = !this.cfg.default_push_set_upstream;
+                                config::save(&this.cfg);
+                                cx.notify();
+                            })))
+                            .child(self.setting_toggle("set-auto", "Launch at Windows sign-in", None, autostart, t_auto, cx.listener(move |this, _, _, cx| {
+                                let ok = platform::set_autostart(!autostart);
+                                this.toast(ToastMessage::Ui(this.palette.tr(if ok && !autostart { "Auto-start enabled" } else { "Auto-start disabled" }).into()), ok, false, cx);
+                                cx.notify();
+                            }))),
+                    ))
                     // ---- FOOTER / QUIT ----
-                    .child(
+                    .when(cur_cat == SettingsCategory::System, |col| col.child(
                         div()
                             .p(px(11.0))
                             .rounded(px(14.0))
@@ -5155,7 +5202,8 @@ impl HyperGitView {
                                         cx.quit();
                                     }))),
                             ),
-                    ),
+                    )),
+            )
             )
             .into_any_element()
     }
@@ -6789,14 +6837,29 @@ impl Render for HyperGitView {
             }
         };
         self.last_capsule_rect = (cap_left, cap_top, cur_w, cur_h);
-        if self.pending_hwnd_shrink
-            && self.active_slider.is_none()
-            && !self.rig.panel_w.is_moving()
-            && !self.rig.panel_h.is_moving()
+        if self.expanded
             && !self.dragging
+            && !self.rig.island_moving()
+            && self.active_slider.is_none()
         {
-            self.pending_hwnd_shrink = false;
-            self.apply_panel_dimensions_async();
+            let key = (
+                cap_left.round() as i32,
+                cap_top.round() as i32,
+                cur_w.round() as i32,
+                cur_h.round() as i32,
+            );
+            if self.last_expanded_clip != Some(key) {
+                self.last_expanded_clip = Some(key);
+                platform::set_expanded_clip_async(
+                    self.hwnd,
+                    dock,
+                    cap_left,
+                    cap_top,
+                    cur_w,
+                    cur_h,
+                    window.scale_factor(),
+                );
+            }
         }
 
         let bloom_gate = ((w_raw - 0.34) / 0.56).clamp(0.0, 1.0);

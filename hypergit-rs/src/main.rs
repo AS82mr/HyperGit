@@ -141,12 +141,14 @@ fn main() {
             view::bind_keys(cx);
             diff_popup::bind_keys(cx);
 
-            let init_win_w = initial_cfg.panel_width_px.clamp(360.0, 660.0) + 38.0;
-            let init_win_h = initial_cfg.panel_height_px.clamp(520.0, 1080.0) + 32.0;
+            // Allocate the transparent HWND ONCE at full max panel canvas so adjusting panel width/height
+            // animates smoothly via GPU springs with ZERO SetWindowPos swapchain resize or flicker!
+            const MAX_WIN_W: f32 = 698.0; // 660 + 38
+            const MAX_WIN_H: f32 = 1112.0; // 1080 + 32
             let bounds = if let Some(d) = cx.displays().first() {
                 let b = d.bounds();
-                let w = px(init_win_w.min((f32::from(b.size.width) - 24.0).max(360.0)));
-                let h = px(init_win_h.min((f32::from(b.size.height) - 24.0).max(360.0)));
+                let w = px(MAX_WIN_W.min((f32::from(b.size.width) - 24.0).max(360.0)));
+                let h = px(MAX_WIN_H.min((f32::from(b.size.height) - 24.0).max(520.0)));
                 let x = match initial_dock {
                     DockMode::Left => b.origin.x,
                     DockMode::Top | DockMode::Float => b.origin.x + (b.size.width - w) * 0.5,
@@ -611,10 +613,18 @@ fn main() {
                                 // ---- 4. Expanded auto-collapse when cursor leaves ----
                                 enter_since = None;
                                 let (cl, ct, cw, ch) = v.last_capsule_rect();
-                                let pl = l + (cl * scale).round() as i32;
-                                let pt = t + (ct * scale).round() as i32;
-                                let pr = pl + (cw * scale).round() as i32;
+                                let mut pl = l + (cl * scale).round() as i32;
+                                let mut pt = t + (ct * scale).round() as i32;
+                                let mut pr = pl + (cw * scale).round() as i32;
                                 let pb = pt + (ch * scale).round() as i32;
+                                // Extend flush to the docked screen edge so resting the mouse against the
+                                // monitor edge never triggers a hover-out/re-open oscillation!
+                                match v.cfg.dock() {
+                                    DockMode::Right => pr = pr.max(r),
+                                    DockMode::Left => pl = pl.min(l),
+                                    DockMode::Top => pt = pt.min(t),
+                                    DockMode::Float => {}
+                                }
                                 let pad = (6.0 * scale).round() as i32;
                                 let inside = cx_px >= pl - pad
                                     && cx_px <= pr + pad

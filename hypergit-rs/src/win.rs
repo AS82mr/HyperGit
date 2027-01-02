@@ -829,6 +829,45 @@ pub mod platform {
         let _ = worker().send(WinCmd::SetRegion { hwnd: hwnd_raw, left, top, right, bottom, radius });
     }
 
+    /// Clip a fixed max-canvas HWND tightly around the settled expanded capsule (+ shadow margin)
+    /// while extending flush to the docked screen edge so clicks outside pass straight through and
+    /// zero swapchain resize/flicker ever occurs when resizing panel width/height.
+    pub fn set_expanded_clip_async(
+        hwnd_raw: isize,
+        dock: DockMode,
+        cap_left: f32,
+        cap_top: f32,
+        cur_w: f32,
+        cur_h: f32,
+        scale: f32,
+    ) {
+        let (wl, wt, wr, wb) = window_rect(hwnd_raw);
+        let win_w = wr - wl;
+        let win_h = wb - wt;
+        if win_w <= 0 || win_h <= 0 {
+            return;
+        }
+        let (il, it, _, _) = client_insets(hwnd_raw);
+        let sc = scale.max(0.5);
+        let pad = (24.0 * sc).round() as i32;
+        let rad = (26.0 * sc).round() as i32;
+        let mut left = il + (cap_left * sc).round() as i32 - pad;
+        let mut top = it + (cap_top * sc).round() as i32 - pad;
+        let mut right = il + ((cap_left + cur_w) * sc).round() as i32 + pad;
+        let mut bottom = it + ((cap_top + cur_h) * sc).round() as i32 + pad;
+        match dock {
+            DockMode::Right => right = win_w + rad,
+            DockMode::Left => left = -rad,
+            DockMode::Top => top = -rad,
+            DockMode::Float => {}
+        }
+        left = left.max(-rad);
+        top = top.max(-rad);
+        right = right.min(win_w + rad);
+        bottom = bottom.min(win_h + rad);
+        let _ = worker().send(WinCmd::SetRegion { hwnd: hwnd_raw, left, top, right, bottom, radius: rad });
+    }
+
     /// Expose the full transparent DirectComposition canvas during morph & expanded state (0ms, no hitch!).
     pub fn clear_clip_async(hwnd_raw: isize, activate: bool) {
         let _ = worker().send(WinCmd::ClearRegion { hwnd: hwnd_raw, activate });

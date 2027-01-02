@@ -34,8 +34,11 @@ Start a project locally with `git init` and click **`Publish`** right from the t
   <img src="assets/publish-and-organizer.png" alt="Guided Publish to GitHub wizard and Repo Organizer" width="96%" />
 </div>
 
-### 10-Language Interface &amp; Multi-Line Commits
-Choose **`Auto (RustyFiles)`** (following `look.json` / `--lang`) or pick from **10 built-in languages** — English, Korean, Spanish, French, German, Simplified Chinese, Japanese, Portuguese, Turkish, and Russian — right inside **Settings › Language** with live placeholder updates (special thanks to `@scarlel96-design` in [#2](https://github.com/AS82mr/HyperGit/pull/2) for the Korean localization foundation). On the Changes tab, toggle **`Body`** beside `Amend` (or paste multi-line text) to write full subject + bulleted commit messages with a `72`-char hint, committed cleanly via `git commit -F -`.
+### 11-Language Interface &amp; Multi-Line Commits
+Choose **`Auto (RustyFiles)`** (following `look.json` / `--lang`) or pick from **11 built-in languages** — English, Korean, Spanish, French, German, Simplified Chinese, Japanese, Portuguese, Turkish, Russian, and Hungarian — right inside **Settings › Behavior › Language** with live placeholder updates (special thanks to `@scarlel96-design` in [#2](https://github.com/AS82mr/HyperGit/pull/2) for Korean and `@sDominik01` in [#5](https://github.com/AS82mr/HyperGit/pull/5) for Hungarian). On the Changes tab, toggle **`Body`** beside `Amend` (or paste multi-line text) to write full subject + bulleted commit messages with a `72`-char hint, committed cleanly via `git commit -F -`.
+
+### Categorized Settings, Scaling &amp; Custom Fonts
+Settings are cleanly split into **`Appearance`**, **`Behavior`**, and **`System`** with independent scroll memory across collapse/expand and tab switches. Adjust **Font Size** (`80%`–`150%`), **Panel Width** (`360`–`660 px`), and **Panel Height** (`520`–`1080 px`) with zero-flicker live spring animation, and pick any installed Windows font directly inside **Display &amp; Typography**.
 
 ### History Accordion, Per-File Revert &amp; Pinnable Hold-to-Preview Diff
 Click any commit to expand its changed files inline (no double scrollbars), revert a single file from an older commit (left unstaged for review) or the whole commit, or click any hash to open it in your browser. **Hold left-click on any `Diff` button** to pop open a centered diff viewer — move your cursor onto the popup to **automatically pin it**, scroll freely, click any line or **`Copy`** (`Ctrl+C`) to copy text, and close via `Esc`, `×`, or the optional **Auto-unpin diff when cursor leaves** toggle in Settings.

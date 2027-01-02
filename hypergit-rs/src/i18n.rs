@@ -397,6 +397,14 @@ fn tr_ko<'a>(source: &'a str) -> &'a str {
         "TOP · CENTER" => "상단 · 중앙",
         "TOP EDGE" => "상단 가장자리",
         "ORB" => "원형",
+        "Appearance" => "모양",
+        "System" => "시스템",
+        "Git & System" => "Git 및 시스템",
+        "Compact" => "작게",
+        "Wide" => "넓게",
+        "Short" => "낮게",
+        "Tall" => "높게",
+        "System Default" => "시스템 기본",
         _ => source,
     }
 }
@@ -551,6 +559,14 @@ fn tr_es<'a>(source: &'a str) -> &'a str {
         "Auto" => "Auto",
         "General" => "General",
         "None" => "Ninguno",
+        "Appearance" => "Apariencia",
+        "System" => "Sistema",
+        "Git & System" => "Git y sistema",
+        "Compact" => "Compacto",
+        "Wide" => "Ancho",
+        "Short" => "Bajo",
+        "Tall" => "Alto",
+        "System Default" => "Predeterminado del sistema",
         _ => source,
     }
 }
@@ -705,6 +721,14 @@ fn tr_fr<'a>(source: &'a str) -> &'a str {
         "Auto" => "Auto",
         "General" => "Général",
         "None" => "Aucun",
+        "Appearance" => "Apparence",
+        "System" => "Système",
+        "Git & System" => "Git et système",
+        "Compact" => "Compact",
+        "Wide" => "Large",
+        "Short" => "Bas",
+        "Tall" => "Haut",
+        "System Default" => "Système par défaut",
         _ => source,
     }
 }
@@ -858,6 +882,14 @@ fn tr_de<'a>(source: &'a str) -> &'a str {
         "Auto" => "Auto",
         "General" => "Allgemein",
         "None" => "Keine",
+        "Appearance" => "Darstellung",
+        "System" => "System",
+        "Git & System" => "Git & System",
+        "Compact" => "Kompakt",
+        "Wide" => "Breit",
+        "Short" => "Niedrig",
+        "Tall" => "Hoch",
+        "System Default" => "Systemstandard",
         _ => source,
     }
 }
@@ -1011,6 +1043,14 @@ fn tr_zh<'a>(source: &'a str) -> &'a str {
         "Auto" => "自动",
         "General" => "通用",
         "None" => "无",
+        "Appearance" => "外观",
+        "System" => "系统",
+        "Git & System" => "Git 与系统",
+        "Compact" => "紧凑",
+        "Wide" => "宽",
+        "Short" => "矮",
+        "Tall" => "高",
+        "System Default" => "系统默认",
         _ => source,
     }
 }
@@ -1164,6 +1204,14 @@ fn tr_ja<'a>(source: &'a str) -> &'a str {
         "Auto" => "自動",
         "General" => "一般",
         "None" => "なし",
+        "Appearance" => "外観",
+        "System" => "システム",
+        "Git & System" => "Git とシステム",
+        "Compact" => "コンパクト",
+        "Wide" => "広い",
+        "Short" => "低い",
+        "Tall" => "高い",
+        "System Default" => "システム標準",
         _ => source,
     }
 }
@@ -1317,6 +1365,14 @@ fn tr_pt<'a>(source: &'a str) -> &'a str {
         "Auto" => "Auto",
         "General" => "Geral",
         "None" => "Nenhum",
+        "Appearance" => "Aparência",
+        "System" => "Sistema",
+        "Git & System" => "Git e sistema",
+        "Compact" => "Compacto",
+        "Wide" => "Largo",
+        "Short" => "Baixo",
+        "Tall" => "Alto",
+        "System Default" => "Padrão do sistema",
         _ => source,
     }
 }
@@ -1470,6 +1526,14 @@ fn tr_tr<'a>(source: &'a str) -> &'a str {
         "Auto" => "Otomatik",
         "General" => "Genel",
         "None" => "Yok",
+        "Appearance" => "Görünüm",
+        "System" => "Sistem",
+        "Git & System" => "Git ve Sistem",
+        "Compact" => "Kompakt",
+        "Wide" => "Geniş",
+        "Short" => "Kısa",
+        "Tall" => "Uzun",
+        "System Default" => "Sistem Varsayılanı",
         _ => source,
     }
 }
@@ -1623,6 +1687,14 @@ fn tr_ru<'a>(source: &'a str) -> &'a str {
         "Auto" => "Авто",
         "General" => "Общие",
         "None" => "Нет",
+        "Appearance" => "Оформление",
+        "System" => "Система",
+        "Git & System" => "Git и система",
+        "Compact" => "Компактный",
+        "Wide" => "Широкий",
+        "Short" => "Низкий",
+        "Tall" => "Высокий",
+        "System Default" => "Системный",
         _ => source,
     }
 }
@@ -1939,6 +2011,14 @@ fn tr_hu<'a>(source: &'a str) -> &'a str {
         "TOP · CENTER" => "FENT · KÖZÉPEN",
         "TOP EDGE" => "FELSŐ SZÉL",
         "ORB" => "GÖMB",
+        "Appearance" => "Megjelenés",
+        "System" => "Rendszer",
+        "Git & System" => "Git és rendszer",
+        "Compact" => "Kompakt",
+        "Wide" => "Széles",
+        "Short" => "Alacsony",
+        "Tall" => "Magas",
+        "System Default" => "Rendszer alapértelmezett",
         _ => source,
     }
 }
